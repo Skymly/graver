@@ -18,11 +18,14 @@ jobs:
       - uses: actions/setup-dotnet@v5
         with:
           global-json-file: global.json
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
-      - run: dotnet build .\Graver.slnx
+      - run: dotnet build Graver.slnx
       - run: cargo build --locked --release -p graver-service -p graver-tsf
       - run: cargo build --locked --release -p graver-tsf --target i686-pc-windows-msvc
+      - run: python -B -X utf8 tools/parity.py
       - run: dotnet fsi tools/settings-test.fsx
-      - run: python tools/parity.py
