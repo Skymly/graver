@@ -86,6 +86,16 @@ impl TextService {
 }
 
 impl Shared {
+    fn create_panel(self: &Rc<Self>, sink: ITfCompositionSink) -> windows_core::Result<Panel> {
+        let weak = Rc::downgrade(self);
+        let sink = sink.downgrade()?;
+        Panel::new(move |key| {
+            if let (Some(shared), Some(sink)) = (weak.upgrade(), sink.upgrade()) {
+                shared.notify(&sink, key);
+            }
+        })
+    }
+
     fn panel(&self) -> Option<Rc<Panel>> {
         self.panel.borrow().clone()
     }
@@ -282,12 +292,12 @@ struct EndEdit {
 
 impl ITfEditSession_Impl for EndEdit_Impl {
     fn DoEditSession(&self, ec: u32) -> windows_core::Result<()> {
-        unsafe {
+        crate::com(|| unsafe {
             if self.discard {
                 self.composition.GetRange()?.SetText(ec, 0, &[])?;
             }
             self.composition.EndComposition(ec)
-        }
+        })
     }
 }
 
@@ -404,94 +414,98 @@ fn editable(context: &ITfContext) -> bool {
 
 impl ITfThreadMgrEventSink_Impl for TextService_Impl {
     fn OnInitDocumentMgr(&self, _: Ref<ITfDocumentMgr>) -> windows_core::Result<()> {
-        Ok(())
+        crate::com(|| Ok(()))
     }
     fn OnUninitDocumentMgr(&self, _: Ref<ITfDocumentMgr>) -> windows_core::Result<()> {
-        Ok(())
+        crate::com(|| Ok(()))
     }
     fn OnSetFocus(
         &self,
         new: Ref<ITfDocumentMgr>,
         old: Ref<ITfDocumentMgr>,
     ) -> windows_core::Result<()> {
-        if new.as_ref() != old.as_ref() {
-            self.lose_focus();
-            if !new.is_null() {
-                self.shared.connect();
+        crate::com(|| {
+            if new.as_ref() != old.as_ref() {
+                self.lose_focus();
+                if !new.is_null() {
+                    self.shared.connect();
+                }
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
     fn OnPushContext(&self, _: Ref<ITfContext>) -> windows_core::Result<()> {
-        self.lose_focus();
-        self.shared.connect();
-        Ok(())
-    }
-    fn OnPopContext(&self, context: Ref<ITfContext>) -> windows_core::Result<()> {
-        if self.shared.context.borrow().as_ref() == context.as_ref() {
+        crate::com(|| {
             self.lose_focus();
             self.shared.connect();
-        };
-        Ok(())
+            Ok(())
+        })
+    }
+    fn OnPopContext(&self, context: Ref<ITfContext>) -> windows_core::Result<()> {
+        crate::com(|| {
+            if self.shared.context.borrow().as_ref() == context.as_ref() {
+                self.lose_focus();
+                self.shared.connect();
+            };
+            Ok(())
+        })
     }
 }
 
 impl ITfTextInputProcessor_Impl for TextService_Impl {
     fn Activate(&self, ptim: Ref<ITfThreadMgr>, tid: u32) -> windows_core::Result<()> {
-        let thread = ptim.as_ref().ok_or(E_INVALIDARG)?;
-        if self.shared.thread.borrow().is_some() {
-            return Err(E_FAIL.into());
-        }
-        let mgr = thread.cast::<ITfKeystrokeMgr>()?;
-        let source = thread.cast::<ITfSource>()?;
-        let weak = Rc::downgrade(&self.shared);
-        let sink = self.to_interface::<ITfCompositionSink>();
-        let panel = Panel::new(move |key| {
-            if let Some(shared) = weak.upgrade() {
-                shared.notify(&sink, key);
+        crate::com(|| {
+            let thread = ptim.as_ref().ok_or(E_INVALIDARG)?;
+            if self.shared.thread.borrow().is_some() {
+                return Err(E_FAIL.into());
             }
-        })?;
-        let events = self.to_interface::<ITfThreadMgrEventSink>();
-        let cookie = unsafe { source.AdviseSink(&ITfThreadMgrEventSink::IID, &events)? };
-        if let Err(err) =
-            unsafe { mgr.AdviseKeyEventSink(tid, &self.to_interface::<ITfKeyEventSink>(), true) }
-        {
-            unsafe {
-                let _ = source.UnadviseSink(cookie);
+            let mgr = thread.cast::<ITfKeystrokeMgr>()?;
+            let source = thread.cast::<ITfSource>()?;
+            let panel = self.shared.create_panel(self.to_interface())?;
+            let events = self.to_interface::<ITfThreadMgrEventSink>();
+            let cookie = unsafe { source.AdviseSink(&ITfThreadMgrEventSink::IID, &events)? };
+            if let Err(err) = unsafe {
+                mgr.AdviseKeyEventSink(tid, &self.to_interface::<ITfKeyEventSink>(), true)
+            } {
+                unsafe {
+                    let _ = source.UnadviseSink(cookie);
+                }
+                return Err(err);
             }
-            return Err(err);
-        }
-        self.shared.client_id.set(tid);
-        self.shared.cookie.set(cookie);
-        self.shared.thread.replace(Some(thread.clone()));
-        self.shared.panel.replace(Some(Rc::new(panel)));
-        #[cfg(test)]
-        crate::desktop_test::SINK
-            .with(|slot| slot.replace(Some(self.to_interface::<ITfKeyEventSink>())));
-        self.shared.connect();
-        Ok(())
+            self.shared.client_id.set(tid);
+            self.shared.cookie.set(cookie);
+            self.shared.thread.replace(Some(thread.clone()));
+            self.shared.panel.replace(Some(Rc::new(panel)));
+            #[cfg(test)]
+            crate::desktop_test::SINK
+                .with(|slot| slot.replace(Some(self.to_interface::<ITfKeyEventSink>())));
+            self.shared.connect();
+            Ok(())
+        })
     }
 
     fn Deactivate(&self) -> windows_core::Result<()> {
-        #[cfg(test)]
-        crate::desktop_test::SINK.with(|slot| slot.take());
-        if let Some(thread) = self.shared.thread.take() {
-            if let Ok(source) = thread.cast::<ITfSource>() {
-                unsafe {
-                    let _ = source.UnadviseSink(self.shared.cookie.replace(TF_INVALID_COOKIE));
+        crate::com(|| {
+            #[cfg(test)]
+            crate::desktop_test::SINK.with(|slot| slot.take());
+            if let Some(thread) = self.shared.thread.take() {
+                if let Ok(source) = thread.cast::<ITfSource>() {
+                    unsafe {
+                        let _ = source.UnadviseSink(self.shared.cookie.replace(TF_INVALID_COOKIE));
+                    }
+                }
+                if let Ok(mgr) = thread.cast::<ITfKeystrokeMgr>() {
+                    unsafe {
+                        let _ = mgr.UnadviseKeyEventSink(self.shared.client_id.get());
+                    }
                 }
             }
-            if let Ok(mgr) = thread.cast::<ITfKeystrokeMgr>() {
-                unsafe {
-                    let _ = mgr.UnadviseKeyEventSink(self.shared.client_id.get());
-                }
-            }
-        }
-        self.shared.cancel();
-        self.shared.panel.take();
-        self.shared.english.set(false);
-        self.shared.shift.set(false);
-        Ok(())
+            self.shared.cancel();
+            self.shared.panel.take();
+            self.shared.english.set(false);
+            self.shared.shift.set(false);
+            Ok(())
+        })
     }
 }
 
@@ -502,21 +516,25 @@ impl ITfTextInputProcessorEx_Impl for TextService_Impl {
         tid: u32,
         dwflags: u32,
     ) -> windows_core::Result<()> {
-        if dwflags & (TF_TMF_SECUREMODE | TF_TMF_UIELEMENTENABLEDONLY) != 0 {
-            return Ok(());
-        }
-        ITfTextInputProcessor_Impl::Activate(self, ptim, tid)
+        crate::com(|| {
+            if dwflags & (TF_TMF_SECUREMODE | TF_TMF_UIELEMENTENABLEDONLY) != 0 {
+                return Ok(());
+            }
+            ITfTextInputProcessor_Impl::Activate(self, ptim, tid)
+        })
     }
 }
 
 impl ITfKeyEventSink_Impl for TextService_Impl {
     fn OnSetFocus(&self, foreground: BOOL) -> windows_core::Result<()> {
-        if foreground.as_bool() {
-            self.shared.connect();
-        } else {
-            self.lose_focus();
-        }
-        Ok(())
+        crate::com(|| {
+            if foreground.as_bool() {
+                self.shared.connect();
+            } else {
+                self.lose_focus();
+            }
+            Ok(())
+        })
     }
 
     fn OnTestKeyDown(
@@ -525,19 +543,21 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> windows_core::Result<BOOL> {
-        let key = current_key(wparam.0 as u32);
-        if lparam.0 & (1 << 30) == 0 {
-            self.shared.erased_at.set(None);
-            self.shared.shift.set(
-                wparam.0 == VK_SHIFT.0 as usize
-                    && !key.ctrl
-                    && !key.alt
-                    && !key_down(VK_LWIN.0)
-                    && !key_down(VK_RWIN.0)
-                    && self.ready_for_input(pic.as_ref()),
-            );
-        }
-        Ok(self.wants(pic.as_ref(), &key, lparam).into())
+        crate::com(|| {
+            let key = current_key(wparam.0 as u32);
+            if lparam.0 & (1 << 30) == 0 {
+                self.shared.erased_at.set(None);
+                self.shared.shift.set(
+                    wparam.0 == VK_SHIFT.0 as usize
+                        && !key.ctrl
+                        && !key.alt
+                        && !key_down(VK_LWIN.0)
+                        && !key_down(VK_RWIN.0)
+                        && self.ready_for_input(pic.as_ref()),
+                );
+            }
+            Ok(self.wants(pic.as_ref(), &key, lparam).into())
+        })
     }
 
     fn OnTestKeyUp(
@@ -546,7 +566,9 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
         wparam: WPARAM,
         _lparam: LPARAM,
     ) -> windows_core::Result<BOOL> {
-        Ok((wparam.0 == VK_SHIFT.0 as usize && self.can_toggle_language(pic.as_ref())).into())
+        crate::com(|| {
+            Ok((wparam.0 == VK_SHIFT.0 as usize && self.can_toggle_language(pic.as_ref())).into())
+        })
     }
 
     fn OnKeyDown(
@@ -555,25 +577,27 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> windows_core::Result<BOOL> {
-        let key = current_key(wparam.0 as u32);
-        if !self.wants(pic.as_ref(), &key, lparam) {
-            return Ok(false.into());
-        }
-        if self.guard_backspace(&key, lparam) {
-            return Ok(true.into());
-        }
-        if !pic.as_ref().is_some_and(|context| {
-            crate::scope::permits_input(context, self.shared.client_id.get())
-        }) {
-            self.lose_focus();
-            return Ok(false.into());
-        }
-        self.shared.context.replace(pic.as_ref().cloned());
-        let eaten = self.shared.enqueue(key);
-        if !eaten {
-            self.lose_focus();
-        }
-        Ok(eaten.into())
+        crate::com(|| {
+            let key = current_key(wparam.0 as u32);
+            if !self.wants(pic.as_ref(), &key, lparam) {
+                return Ok(false.into());
+            }
+            if self.guard_backspace(&key, lparam) {
+                return Ok(true.into());
+            }
+            if !pic.as_ref().is_some_and(|context| {
+                crate::scope::permits_input(context, self.shared.client_id.get())
+            }) {
+                self.lose_focus();
+                return Ok(false.into());
+            }
+            self.shared.context.replace(pic.as_ref().cloned());
+            let eaten = self.shared.enqueue(key);
+            if !eaten {
+                self.lose_focus();
+            }
+            Ok(eaten.into())
+        })
     }
 
     fn OnKeyUp(
@@ -582,31 +606,33 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
         wparam: WPARAM,
         _lparam: LPARAM,
     ) -> windows_core::Result<BOOL> {
-        if wparam.0 != VK_SHIFT.0 as usize {
-            return Ok(false.into());
-        }
-        let toggle = self.can_toggle_language(pic.as_ref());
-        self.shared.shift.set(false);
-        if !toggle
-            || !pic.as_ref().is_some_and(|context| {
-                crate::scope::permits_input(context, self.shared.client_id.get())
-            })
-        {
-            return Ok(false.into());
-        }
-        if self.shared.active.get()
-            && !self.shared.enqueue(KeyRequest {
-                kind: KeyKind::Enter,
-                shift: false,
-                ctrl: false,
-                alt: false,
-            })
-        {
-            self.lose_focus();
-            return Ok(false.into());
-        }
-        self.shared.english.set(!self.shared.english.get());
-        Ok(true.into())
+        crate::com(|| {
+            if wparam.0 != VK_SHIFT.0 as usize {
+                return Ok(false.into());
+            }
+            let toggle = self.can_toggle_language(pic.as_ref());
+            self.shared.shift.set(false);
+            if !toggle
+                || !pic.as_ref().is_some_and(|context| {
+                    crate::scope::permits_input(context, self.shared.client_id.get())
+                })
+            {
+                return Ok(false.into());
+            }
+            if self.shared.active.get()
+                && !self.shared.enqueue(KeyRequest {
+                    kind: KeyKind::Enter,
+                    shift: false,
+                    ctrl: false,
+                    alt: false,
+                })
+            {
+                self.lose_focus();
+                return Ok(false.into());
+            }
+            self.shared.english.set(!self.shared.english.get());
+            Ok(true.into())
+        })
     }
 
     fn OnPreservedKey(
@@ -614,7 +640,7 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
         _pic: Ref<ITfContext>,
         _rguid: *const windows_core::GUID,
     ) -> windows_core::Result<BOOL> {
-        Ok(false.into())
+        crate::com(|| Ok(false.into()))
     }
 }
 
@@ -624,14 +650,16 @@ impl ITfCompositionSink_Impl for TextService_Impl {
         _ecwrite: u32,
         composition: Ref<ITfComposition>,
     ) -> windows_core::Result<()> {
-        if composition.as_ref().is_some()
-            && self.shared.composition.borrow().as_ref() == composition.as_ref()
-        {
-            self.shared.composition.take();
-            self.shared.reset();
-            self.shared.connect();
-        }
-        Ok(())
+        crate::com(|| {
+            if composition.as_ref().is_some()
+                && self.shared.composition.borrow().as_ref() == composition.as_ref()
+            {
+                self.shared.composition.take();
+                self.shared.reset();
+                self.shared.connect();
+            }
+            Ok(())
+        })
     }
 }
 
@@ -647,33 +675,35 @@ struct ApplyEdit {
 
 impl ITfEditSession_Impl for ApplyEdit_Impl {
     fn DoEditSession(&self, ec: u32) -> windows_core::Result<()> {
-        if self.epoch != self.shared.epoch.get() {
-            return Ok(());
-        }
-        let result = match &self.decision {
-            KeyDecision::ReturnToHost => Ok(()),
-            KeyDecision::UpdatePreedit(text) if text.is_empty() => {
-                finish(ec, &self.context, &self.shared, "")
+        crate::com(|| {
+            if self.epoch != self.shared.epoch.get() {
+                return Ok(());
             }
-            KeyDecision::UpdatePreedit(_) => {
-                set_preedit(ec, &self.context, &self.shared, &self.sink, &self.update)
-            }
-            KeyDecision::CommitAndEnd(text) => finish(ec, &self.context, &self.shared, text),
-        };
-        if self.epoch == self.shared.epoch.get() {
-            self.shared.editing.set(false);
-            self.shared.visible.replace(self.update.preedit.clone());
-            if self.shared.queue.borrow().is_empty() {
-                self.shared.active.set(!self.update.preedit.is_empty());
-                if !self.shared.active.get() {
-                    self.shared.context.take();
+            let result = match &self.decision {
+                KeyDecision::ReturnToHost => Ok(()),
+                KeyDecision::UpdatePreedit(text) if text.is_empty() => {
+                    finish(ec, &self.context, &self.shared, "")
+                }
+                KeyDecision::UpdatePreedit(_) => {
+                    set_preedit(ec, &self.context, &self.shared, &self.sink, &self.update)
+                }
+                KeyDecision::CommitAndEnd(text) => finish(ec, &self.context, &self.shared, text),
+            };
+            if self.epoch == self.shared.epoch.get() {
+                self.shared.editing.set(false);
+                self.shared.visible.replace(self.update.preedit.clone());
+                if self.shared.queue.borrow().is_empty() {
+                    self.shared.active.set(!self.update.preedit.is_empty());
+                    if !self.shared.active.get() {
+                        self.shared.context.take();
+                    }
+                }
+                if result.is_err() || self.shared.idle.borrow().is_none() || !self.shared.pump() {
+                    self.shared.cancel();
                 }
             }
-            if result.is_err() || self.shared.idle.borrow().is_none() || !self.shared.pump() {
-                self.shared.cancel();
-            }
-        }
-        result
+            result
+        })
     }
 }
 
@@ -716,7 +746,7 @@ fn set_preedit(
         {
             if let Ok(area) = unsafe { view.GetScreenExt() } {
                 rect = RECT {
-                    bottom: area.top + 24,
+                    bottom: area.top.saturating_add(24),
                     ..area
                 };
             } else {
@@ -865,6 +895,38 @@ mod tests {
         },
     };
     use windows::core::PCWSTR;
+
+    #[test]
+    fn reentrant_com_borrow_failure_returns_an_hresult() {
+        use windows_core::AsImpl;
+        let _lock = crate::tests::COM_TEST.lock().unwrap();
+        let tip: ITfTextInputProcessor = TextService::production().into();
+        let service: &TextService = unsafe { tip.as_impl() };
+        let sink: ITfKeyEventSink = tip.cast().unwrap();
+        let busy = service.shared.context.borrow_mut();
+        let error = unsafe { sink.OnSetFocus(false) }.unwrap_err();
+        assert_eq!(error.code(), windows::Win32::Foundation::E_UNEXPECTED);
+        drop(busy);
+        unsafe { sink.OnSetFocus(false) }.unwrap();
+    }
+
+    #[test]
+    fn releasing_tip_without_deactivate_releases_the_panel_and_module() {
+        use windows::Win32::Foundation::{S_FALSE, S_OK};
+        use windows_core::AsImpl;
+
+        let _lock = crate::tests::COM_TEST.lock().unwrap();
+        let tip: ITfTextInputProcessor = TextService::production().into();
+        let service: &TextService = unsafe { tip.as_impl() };
+        let probe = Rc::downgrade(&service.shared);
+        let panel = service.shared.create_panel(tip.cast().unwrap()).unwrap();
+        service.shared.panel.replace(Some(Rc::new(panel)));
+        assert_eq!(crate::DllCanUnloadNow(), S_FALSE);
+        drop(tip);
+        assert!(probe.upgrade().is_none());
+        assert_eq!(crate::OBJECTS.load(Ordering::SeqCst), 0);
+        assert_eq!(crate::DllCanUnloadNow(), S_OK);
+    }
 
     #[test]
     fn activation_holds_one_pipe_until_deactivate() {

@@ -122,38 +122,48 @@ struct Job {
 }
 
 unsafe extern "system" fn run(instance: PTP_CALLBACK_INSTANCE, context: *mut c_void) {
-    // SAFETY: submit transferred exactly one box to this callback. HWND is
-    // used only to post a wakeup; no pointer or user text travels in it.
-    let Job {
-        module,
-        hwnd,
-        tx,
-        key,
-        mut connection,
-    } = *unsafe { Box::from_raw(context.cast::<Job>()) };
-    unsafe { FreeLibraryWhenCallbackReturns(instance, module) };
-    let decision = if let Some(key) = key {
-        Some(connection.handle_key(key))
-    } else {
-        connection.activate_session();
-        if let Some(session) = &mut connection.session
-            && session.start_pinyin().is_err()
-        {
-            connection.end_session();
-        }
-        None
-    };
-    let update = std::mem::take(&mut connection.update);
-    if tx
-        .send(Reply {
-            connection,
-            decision,
-            update,
+    crate::guard((), || {
+        // SAFETY: submit transferred exactly one box to this callback. HWND is
+        // used only to post a wakeup; no pointer or user text travels in it.
+        let Job {
+            module,
+            hwnd,
+            tx,
+            key,
+            mut connection,
+        } = *unsafe { Box::from_raw(context.cast::<Job>()) };
+        unsafe { FreeLibraryWhenCallbackReturns(instance, module) };
+        // Wake the apartment even on panic so it can finish an accepted key
+        // and discard the interrupted session rather than wait forever.
+        let decision = crate::guard(None, || {
+            Some(if let Some(key) = key {
+                Some(connection.handle_key(key))
+            } else {
+                connection.activate_session();
+                if let Some(session) = &mut connection.session
+                    && session.start_pinyin().is_err()
+                {
+                    connection.end_session();
+                }
+                None
+            })
         })
-        .is_ok()
-    {
-        unsafe {
-            let _ = PostMessageW(Some(hwnd), READY, WPARAM(0), LPARAM(0));
+        .unwrap_or_else(|| {
+            connection.end_session();
+            key.map(|_| KeyDecision::ReturnToHost)
+        });
+        let update = std::mem::take(&mut connection.update);
+        if tx
+            .send(Reply {
+                connection,
+                decision,
+                update,
+            })
+            .is_ok()
+        {
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), READY, WPARAM(0), LPARAM(0));
+            }
         }
-    }
+    });
 }

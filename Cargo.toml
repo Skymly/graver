@@ -25,4 +25,4 @@ unsafe_op_in_unsafe_fn = "warn"
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
-panic = "abort"
+panic = "unwind"

@@ -32,13 +32,37 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use windows::{
     Win32::{
-        Foundation::{CLASS_E_CLASSNOTAVAILABLE, E_INVALIDARG, E_POINTER, S_FALSE, S_OK},
+        Foundation::{
+            CLASS_E_CLASSNOTAVAILABLE, E_INVALIDARG, E_POINTER, E_UNEXPECTED, S_FALSE, S_OK,
+        },
         UI::TextServices::ITfTextInputProcessor,
     },
     core::{GUID, HRESULT, Interface},
 };
 
 use factory::class_object;
+
+#[cfg(not(panic = "unwind"))]
+compile_error!("graver-tsf requires panic=unwind to isolate panics from the host");
+
+fn guard<T>(fallback: T, f: impl FnOnce() -> T) -> T {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(value) => value,
+        Err(payload) => {
+            // Foreign callers cannot unwind. A custom panic payload may itself panic on drop.
+            if let Err(secondary) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload)))
+            {
+                std::mem::forget(secondary);
+            }
+            fallback
+        }
+    }
+}
+
+fn com<T>(f: impl FnOnce() -> windows_core::Result<T>) -> windows_core::Result<T> {
+    guard(None, || Some(f())).unwrap_or_else(|| Err(E_UNEXPECTED.into()))
+}
 
 /// {91a1da98-cdfb-4d2e-8b83-4a2c18e65adf}
 pub const TEXT_SERVICE_CLSID: GUID = GUID::from_u128(0x91a1da98_cdfb_4d2e_8b83_4a2c18e65adf);
@@ -83,37 +107,41 @@ pub unsafe extern "system" fn DllGetClassObject(
     riid: *const GUID,
     ppv: *mut *mut c_void,
 ) -> HRESULT {
-    // SAFETY: a null slot cannot be written. COM callers pass a valid slot.
-    if ppv.is_null() {
-        return E_POINTER;
-    }
-    unsafe { *ppv = core::ptr::null_mut() };
-    if rclsid.is_null() || unsafe { *rclsid } != TEXT_SERVICE_CLSID {
-        return CLASS_E_CLASSNOTAVAILABLE;
-    }
-    if riid.is_null() {
-        return E_INVALIDARG;
-    }
-    class_object(riid, ppv)
+    guard(E_UNEXPECTED, || {
+        // SAFETY: a null slot cannot be written. COM callers pass a valid slot.
+        if ppv.is_null() {
+            return E_POINTER;
+        }
+        unsafe { *ppv = core::ptr::null_mut() };
+        if rclsid.is_null() || unsafe { *rclsid } != TEXT_SERVICE_CLSID {
+            return CLASS_E_CLASSNOTAVAILABLE;
+        }
+        if riid.is_null() {
+            return E_INVALIDARG;
+        }
+        class_object(riid, ppv)
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "system" fn DllCanUnloadNow() -> HRESULT {
-    if OBJECTS.load(Ordering::SeqCst) == 0 && LOCKS.load(Ordering::SeqCst) == 0 {
-        S_OK
-    } else {
-        S_FALSE
-    }
+    guard(S_FALSE, || {
+        if OBJECTS.load(Ordering::SeqCst) == 0 && LOCKS.load(Ordering::SeqCst) == 0 {
+            S_OK
+        } else {
+            S_FALSE
+        }
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "system" fn DllRegisterServer() -> HRESULT {
-    registration::run(true).into()
+    guard(E_UNEXPECTED, || registration::run(true).into())
 }
 
 #[unsafe(no_mangle)]
 pub extern "system" fn DllUnregisterServer() -> HRESULT {
-    registration::run(false).into()
+    guard(E_UNEXPECTED, || registration::run(false).into())
 }
 
 #[cfg(test)]
@@ -123,6 +151,8 @@ mod desktop_test;
 mod tests {
     use super::*;
     use windows::Win32::{System::Com::IClassFactory, UI::TextServices::ITfKeyEventSink};
+
+    pub(super) static COM_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn identities_stay_distinct() {
@@ -147,6 +177,7 @@ mod tests {
     }
     #[test]
     fn class_factory_creates_the_text_service() {
+        let _lock = COM_TEST.lock().unwrap();
         let mut slot = core::ptr::dangling_mut::<c_void>();
         let hr = unsafe { DllGetClassObject(&TEXT_SERVICE_CLSID, &IClassFactory::IID, &mut slot) };
         assert_eq!(hr, S_OK);
@@ -163,6 +194,7 @@ mod tests {
 
     #[test]
     fn native_thread_manager_can_activate_and_deactivate_local_profile() {
+        let _lock = COM_TEST.lock().unwrap();
         with_local_profile(2, |_, activate| activate());
     }
 
@@ -288,6 +320,7 @@ mod tests {
 
     #[test]
     fn wrong_clsid_or_iid_fails_and_clears_the_slot() {
+        let _lock = COM_TEST.lock().unwrap();
         let mut slot = core::ptr::dangling_mut::<c_void>();
         let hr = unsafe { DllGetClassObject(&PROFILE_GUID, &IClassFactory::IID, &mut slot) };
         assert_eq!(hr, CLASS_E_CLASSNOTAVAILABLE);
