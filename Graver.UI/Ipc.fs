@@ -29,6 +29,8 @@ module Ipc =
 
     type Phrases = { Source: string; Revision: uint64; Recovered: bool }
 
+    exception ServiceRejectedException of string
+
     let private errorText (message: string) =
         match message.Split(':') with
         | [| "phrases"; "line"; "0" |] -> "短语文件过大，最多 128 KiB。"
@@ -41,13 +43,14 @@ module Ipc =
         | _ -> "服务拒绝了请求，请检查配置和写入权限。"
 
     type Client(pipeName: string) =
-        member _.Exchange(request: string) = task {
-            use timeout = new CancellationTokenSource(1800)
+        member _.Exchange(request: string, ?timeoutMs: int) = task {
+            let budget = defaultArg timeoutMs 1800
+            use timeout = new CancellationTokenSource(budget)
             let token = timeout.Token
             use pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut,
                                                  PipeOptions.Asynchronous ||| PipeOptions.CurrentUserOnly,
                                                  TokenImpersonationLevel.Anonymous)
-            do! pipe.ConnectAsync(1000, token)
+            do! pipe.ConnectAsync(min 1000 budget, token)
             let payload = Encoding.UTF8.GetBytes(request)
             if payload.Length = 0 || payload.Length > 1048576 then raise (InvalidDataException())
             let header = Array.zeroCreate<byte> 4
@@ -64,12 +67,12 @@ module Ipc =
             if root.GetProperty("v").GetInt32() <> 1 || root.GetProperty("id").GetInt64() <> 1L then
                 raise (InvalidDataException())
             if root.GetProperty("op").GetString() = "error" then
-                raise (InvalidOperationException(errorText (root.GetProperty("message").GetString())))
+                raise (ServiceRejectedException(errorText (root.GetProperty("message").GetString())))
             return root.Clone()
         }
 
-        member this.Ping() = task {
-            let! root = this.Exchange("""{"v":1,"id":1,"op":"ping"}""")
+        member this.Ping(?timeoutMs: int) = task {
+            let! root = this.Exchange("""{"v":1,"id":1,"op":"ping"}""", ?timeoutMs = timeoutMs)
             if root.GetProperty("op").GetString() <> "pong" then raise (InvalidDataException())
         }
 
@@ -114,5 +117,5 @@ module Ipc =
         member this.ReadPhrases() = this.Phrases("""{"v":1,"id":1,"op":"get_phrases"}""")
         member this.SavePhrases(revision: uint64, source: string) =
             if Encoding.UTF8.GetByteCount(source) > 131072 then
-                raise (InvalidOperationException(errorText "phrases:line:0"))
+                raise (ServiceRejectedException(errorText "phrases:line:0"))
             this.Phrases(JsonSerializer.Serialize({| op = "save_phrases"; v = 1; id = 1; revision = revision; source = source |}))

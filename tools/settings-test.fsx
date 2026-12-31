@@ -1,6 +1,8 @@
-// After cargo build --release -p graver-service, or pass an extracted test binary:
+// After dotnet build Graver.slnx and cargo build --release -p graver-service:
 // dotnet fsi tools/settings-test.fsx [-- path/to/graver-service.exe]
-#load "../Graver.UI/Ipc.fs"
+#r "../Graver.UI/bin/Debug/net10.0/Avalonia.Base.dll"
+#r "../Graver.UI/bin/Debug/net10.0/CommunityToolkit.Mvvm.dll"
+#r "../Graver.UI/bin/Debug/net10.0/Graver.UI.dll"
 
 open System
 open System.Buffers.Binary
@@ -10,7 +12,10 @@ open System.IO.Pipes
 open System.Text
 open System.Text.Json
 open System.Threading
+open System.Threading.Tasks
+open CommunityToolkit.Mvvm.Input
 open Graver.UI
+open Graver.UI.ViewModels
 
 let check condition message = if not condition then failwith message
 let run (work: Threading.Tasks.Task<'T>) = work.GetAwaiter().GetResult()
@@ -20,6 +25,9 @@ let phrase = "grv=1,刻字，Graver"
 let id = Environment.ProcessId
 let pipeName = $"{Ipc.pipeName()}.Test.{id}"
 let client = Ipc.Client(pipeName)
+let execute (command: System.Windows.Input.ICommand) =
+    (command :?> IAsyncRelayCommand).ExecuteAsync(null).GetAwaiter().GetResult()
+let vm = MainWindowViewModel(client, fun () -> client.Ping())
 let exe =
     match fsi.CommandLineArgs with
     | [| _ |] -> Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../target/release/graver-service.exe"))
@@ -27,7 +35,62 @@ let exe =
     | _ -> invalidArg "path" "Expected a single path to graver-service.exe"
 let folder = Directory.CreateTempSubdirectory("Graver.Tests.")
 
-let withService test =
+let replyOnce (name: string) (delay: int) (payload: string) = task {
+    use timeout = new CancellationTokenSource(7000)
+    do! Task.Delay(delay, timeout.Token)
+    use server = new NamedPipeServerStream(name, PipeDirection.InOut, 1, PipeTransmissionMode.Byte,
+                                           PipeOptions.Asynchronous ||| PipeOptions.CurrentUserOnly)
+    do! server.WaitForConnectionAsync(timeout.Token)
+    let header = Array.zeroCreate<byte> 4
+    do! server.ReadExactlyAsync(Memory header, timeout.Token)
+    let size = BinaryPrimitives.ReadInt32LittleEndian(ReadOnlySpan header)
+    check (size > 0 && size <= 1048576) "invalid test request"
+    do! server.ReadExactlyAsync(Memory(Array.zeroCreate<byte> size), timeout.Token)
+    let body = Encoding.UTF8.GetBytes(payload)
+    BinaryPrimitives.WriteInt32LittleEndian(Span header, body.Length)
+    do! server.WriteAsync(ReadOnlyMemory(Array.append header body), timeout.Token)
+}
+
+let checkStartup () =
+    let name = pipeName + ".Cold"
+    let probe = Ipc.Client(name)
+    let delayed = replyOnce name 1250 """{"v":1,"id":1,"op":"pong"}"""
+    run (LocalService.waitForReady probe (fun () -> false) 5000)
+    run delayed
+    printfn "Regression GRV-011: late startup passed"
+    let timer = Stopwatch.StartNew()
+    try
+        run (LocalService.waitForReady probe (fun () -> false) 350)
+        failwith "missing service reported ready"
+    with LocalService.StartupException text ->
+        check (text.Contains("超时") && timer.ElapsedMilliseconds < 1500L) "startup budget not enforced"
+    printfn "Regression GRV-011: startup deadline passed"
+
+let checkExited (child: Process) =
+    try
+        run (LocalService.waitForReady client (fun () -> child.HasExited) 5000)
+        failwith "accepted an exited process"
+    with LocalService.StartupException text -> check (text.Contains("提前退出")) "did not notice early exit"
+    printfn "Regression GRV-011: early exit passed"
+
+let checkErrors () =
+    let name = pipeName + ".Invalid"
+    let bad = MainWindowViewModel(Ipc.Client(name), fun () -> Task.FromResult(()))
+    let respond json command =
+        let server = replyOnce name 0 json
+        execute command
+        run server
+    respond """{"v":1,"id":1,"op":"settings","settings":{"page_size":"bad"}}""" bad.LoadCommand
+    check (bad.Status = "设置未更新，请检查服务版本或配置权限。" && bad.CanStart) "raw settings JSON error"
+    printfn "Regression GRV-016: malformed settings passed"
+    respond """{"v":1,"id":1,"op":"phrases","source":42}""" bad.Phrases.LoadCommand
+    check (bad.Phrases.Status = "操作未完成。请检查文件、权限和服务版本。") "raw phrase JSON error"
+    printfn "Regression GRV-016: malformed phrases passed"
+    respond """{"v":1,"id":1,"op":"error","message":"phrases:line:7"}""" bad.Phrases.LoadCommand
+    check (bad.Phrases.Status.StartsWith("第 7 行")) "lost localized service rejection"
+    printfn "Regression GRV-016: localized rejection passed"
+
+let withServiceThen afterExit test =
     let start = ProcessStartInfo(exe, $"--test-instance {id}", UseShellExecute = false)
     start.Environment["LOCALAPPDATA"] <- folder.FullName
     use service = Process.Start(start)
@@ -59,6 +122,9 @@ let withService test =
     finally
         if not service.HasExited then service.Kill()
         service.WaitForExit()
+    afterExit service
+
+let withService test = withServiceThen ignore test
 
 let digit n = sprintf "\"kind\":\"digit\",\"n\":%d" n
 let key kind = sprintf "\"kind\":\"%s\"" kind
@@ -73,7 +139,13 @@ let verify (replay: string -> JsonElement) (settings: Ipc.Settings) =
     check (contains "zongguo" "中国" = settings.fuzzy_retroflex) "retroflex"
 
 try
-    withService (fun replay press ->
+    checkStartup()
+    checkErrors()
+    withServiceThen checkExited (fun replay press ->
+        execute vm.LoadCommand
+        check vm.Ready "view model did not load the isolated service"
+        vm.Vertical <- true
+        check vm.CanSave "draft not detected"
         check (run (client.Read()) = (Ipc.defaults, false)) "initial settings"
         verify replay Ipc.defaults
         replay "shi" |> ignore
@@ -85,7 +157,7 @@ try
                 client.Exchange("""{"v":1,"id":1,"op":"save_settings","settings":{"page_size":10,"vertical":false,"correct_gn":false,"fuzzy_retroflex":false}}""")
                 |> run |> ignore
                 false
-            with :? InvalidOperationException -> true
+            with Ipc.ServiceRejectedException _ -> true
         check rejected "server accepted invalid page size"
         check (run (client.Read()) = (expected, false)) "failed save changed settings"
         verify replay expected
@@ -97,12 +169,17 @@ try
             try
                 client.SavePhrases(revision, source) |> run |> ignore
                 failwith "invalid or stale phrase write succeeded"
-            with :? InvalidOperationException -> ()
+            with Ipc.ServiceRejectedException _ -> ()
         verifyRejected initial.Revision "grv=1,stale"
         verifyRejected saved.Revision (phrase + "\ngrV=2,error")
         let first = (replay "grv").GetProperty("candidates").[0]
         check (first.GetProperty("text").GetString() = "刻字，Graver") "custom rank was not applied")
+    execute vm.SaveCommand
+    check (vm.CanStart && not vm.CanSave && vm.Vertical) "disconnect locked out recovery or discarded edits"
     withService (fun replay _ ->
+        execute vm.StartCommand
+        check (vm.Ready && not vm.CanStart && vm.Vertical && vm.SizeIndex = 2 && vm.CanSave) "reconnect overwrote draft"
+        printfn "Regression GRV-010: disconnect and reconnect with draft passed"
         check (run (client.Read()) = (expected, false)) "settings lost on restart"
         verify replay expected
         check (run (client.Reset()) = (Ipc.defaults, false)) "reset acknowledgement"

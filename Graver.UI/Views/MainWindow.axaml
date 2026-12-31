@@ -89,7 +89,7 @@
         <ScrollViewer>
             <StackPanel Margin="12,14,12,12" Spacing="12">
                 <TextBlock Classes="section" Text="组字服务"/>
-                <TextBlock Classes="muted" Text="服务只在当前用户下运行。启动后自动读取设置，已有服务不会重复启动。请先保存未应用的设置。"/>
+                <TextBlock Classes="muted" Text="服务只在当前用户下运行。重新连接后保留未保存的更改，请核对后保存。"/>
                 <Button Content="启动并连接" Classes="accent" Command="{Binding StartCommand}" IsEnabled="{Binding CanStart}"/>
                 <TextBlock Text="{Binding Status}" TextWrapping="Wrap"/>
                 <Separator Margin="0,6"/>

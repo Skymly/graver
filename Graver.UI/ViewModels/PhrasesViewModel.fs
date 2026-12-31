@@ -9,6 +9,8 @@ open Avalonia.Platform.Storage
 open CommunityToolkit.Mvvm.Input
 open Graver.UI
 
+exception private DraftException of string
+
 type PhrasesViewModel(client: Ipc.Client) as this =
     inherit ViewModelBase()
 
@@ -51,7 +53,7 @@ type PhrasesViewModel(client: Ipc.Client) as this =
                     let! message = action()
                     status <- message
                 with
-                | :? InvalidOperationException as ex -> status <- ex.Message
+                | Ipc.ServiceRejectedException message | DraftException message -> status <- message
                 | :? DecoderFallbackException -> status <- "文件不是有效的 UTF-8 文本。"
                 | :? TimeoutException | :? OperationCanceledException ->
                     status <- "服务未响应。请确认服务已启动，再重新读取。"
@@ -95,13 +97,13 @@ type PhrasesViewModel(client: Ipc.Client) as this =
                 use file = files[0]
                 use! stream = file.OpenReadAsync()
                 if not stream.CanSeek || stream.Length > 131072L then
-                    raise (InvalidOperationException("请选择不超过 128 KiB 的本地文件。"))
+                    raise (DraftException "请选择不超过 128 KiB 的本地文件。")
                 let bytes = Array.zeroCreate<byte> (int stream.Length)
                 do! stream.ReadExactlyAsync(Memory bytes)
                 let text = (utf8.GetString bytes).TrimStart('\uFEFF').ReplaceLineEndings("\n")
                 let merged = if source = "" then text else source + "\n" + text
                 if utf8.GetByteCount(merged) > 131072 then
-                    raise (InvalidOperationException("合并后超过 128 KiB，未更改草稿。"))
+                    raise (DraftException "合并后超过 128 KiB，未更改草稿。")
                 this.Source <- merged
                 return "已追加到草稿。核对后点击「保存短语」校验并应用。"
         })
@@ -116,7 +118,7 @@ type PhrasesViewModel(client: Ipc.Client) as this =
                 use file = result
                 let path = file.TryGetLocalPath()
                 if String.IsNullOrEmpty(path) || File.Exists(path) then
-                    raise (InvalidOperationException("请选择一个新的本地文件名，不覆盖已有文件。"))
+                    raise (DraftException "请选择一个新的本地文件名，不覆盖已有文件。")
                 use output = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, true)
                 do! output.WriteAsync(ReadOnlyMemory(utf8.GetBytes source))
                 return "已导出当前草稿（UTF-8），未更改已保存的短语。"

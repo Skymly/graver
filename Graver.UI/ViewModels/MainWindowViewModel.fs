@@ -6,13 +6,13 @@ open System.Windows.Input
 open CommunityToolkit.Mvvm.Input
 open Graver.UI
 
-type MainWindowViewModel() as this =
+type MainWindowViewModel(client: Ipc.Client, startService: unit -> Task<unit>) as this =
     inherit ViewModelBase()
 
-    let client = Ipc.Client(Ipc.pipeName())
     let phrases = PhrasesViewModel(client)
     let mutable settings = Ipc.defaults
     let mutable saved = None
+    let mutable connected = false
     let mutable needsRepair = false
     let mutable status = "正在连接本地服务…"
     let mutable busy = false
@@ -27,12 +27,14 @@ type MainWindowViewModel() as this =
     let cancel = RelayCommand(Action(fun () -> this.ConfirmClear(false)))
     let start = AsyncRelayCommand(Func<Task>(fun () ->
         this.Run((fun () -> task {
-            do! LocalService.start()
+            do! startService()
             return! client.Read()
-        }), "组字服务已就绪")))
+        }), "组字服务已就绪", preserveDraft = true)))
     let toggleLogin = RelayCommand(Action(fun () -> this.UpdateLogin(true)))
 
     do if LocalService.packaged then this.UpdateLogin(false)
+
+    new() = MainWindowViewModel(Ipc.Client(Ipc.pipeName()), LocalService.start)
 
     member _.Status = status
     member _.Packaged = LocalService.packaged
@@ -40,9 +42,9 @@ type MainWindowViewModel() as this =
     member _.StartupStatus = startupStatus
     member _.ToggleLoginCommand = toggleLogin :> ICommand
     member _.LoginLabel = if startup then "关闭登录启动" else "启用登录启动"
-    member this.CanStart = this.Idle && not this.CanSave
+    member this.CanStart = this.Idle && not connected
     member _.Phrases = phrases
-    member _.Ready = not busy && Option.isSome saved
+    member _.Ready = not busy && connected && Option.isSome saved
     member _.Idle = not busy
     member this.CanSave = this.Ready && (needsRepair || saved <> Some settings)
     member _.Sizes = [| 3 .. 9 |]
@@ -89,7 +91,7 @@ type MainWindowViewModel() as this =
             startup <- if toggle then LocalService.setLogin(not startup) else LocalService.loginEnabled()
             startupStatus <- if startup then "已设置当前用户登录启动" else "未设置登录启动"
         with
-        | :? InvalidOperationException as ex -> startupStatus <- ex.Message
+        | LocalService.StartupException message -> startupStatus <- message
         | _ -> startupStatus <- "无法访问当前用户的启动项。"
         this.OnPropertyChanged("StartupStatus")
         this.OnPropertyChanged("LoginLabel")
@@ -113,21 +115,31 @@ type MainWindowViewModel() as this =
                 try
                     let! count = client.ClearLearning()
                     frequency <- $"已清除，剩余 {count} 个词"
-                with _ ->
+                with
+                | Ipc.ServiceRejectedException message -> frequency <- message
+                | _ ->
+                    connected <- false
+                    status <- "未连接，请重新连接本地服务。"
                     frequency <- "未能确认清除，请重新读取"
                 busy <- false
                 this.UpdateState()
         }
 
-    member private this.Loaded(value, recovered, message) =
-        settings <- value
+    member private this.Loaded(value, recovered, message, preserveDraft) =
+        let keep = preserveDraft && saved.IsSome && saved <> Some settings
+        connected <- true
+        if not keep then settings <- value
+        elif recovered then settings <- { settings with learn = false }
         saved <- Some value
         needsRepair <- recovered
-        status <- if recovered then "配置损坏，已回退并关闭词频学习。请检查并重新保存。" else message
+        status <-
+            if recovered then "配置损坏，已回退并关闭词频学习。请检查并重新保存。"
+            elif keep && settings <> value then "已重新连接，保留了未保存的更改。请核对后保存。"
+            else message
         for name in ["SizeIndex"; "Vertical"; "CorrectGn"; "FuzzyRetroflex"; "Learn"; "FixedFirst"] do
             this.OnPropertyChanged(name)
 
-    member private this.Run(operation: unit -> Task<Ipc.Settings * bool>, message: string) : Task =
+    member private this.Run(operation: unit -> Task<Ipc.Settings * bool>, message: string, ?preserveDraft: bool) : Task =
         task {
             if not busy then
                 this.ConfirmClear(false)
@@ -136,17 +148,22 @@ type MainWindowViewModel() as this =
                 this.UpdateState()
                 try
                     let! value, recovered = operation()
-                    this.Loaded(value, recovered, message)
+                    this.Loaded(value, recovered, message, defaultArg preserveDraft false)
                     try
                         let! count = client.LearningCount()
                         frequency <- $"本地词频：{count} 个词"
-                    with _ ->
-                        frequency <- "词频不可用，请检查文件和权限"
+                    with Ipc.ServiceRejectedException message -> frequency <- message
                 with
+                | Ipc.ServiceRejectedException message -> status <- message
+                | LocalService.StartupException message ->
+                    connected <- false
+                    status <- message
                 | :? TimeoutException | :? OperationCanceledException | :? IO.IOException ->
+                    connected <- false
                     status <- if LocalService.packaged then "未连接，请在「本机服务」中启动。" else "未连接，请启动 graver-service 后重新读取。"
-                | :? InvalidOperationException as ex -> status <- ex.Message
-                | _ -> status <- "设置未更新，请检查服务版本或配置权限。"
+                | _ ->
+                    connected <- false
+                    status <- "设置未更新，请检查服务版本或配置权限。"
                 busy <- false
                 this.UpdateState()
         }
