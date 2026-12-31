@@ -132,7 +132,10 @@ pub fn parse_response(payload: &[u8]) -> Result<ClientResponse, ProtocolError> {
                 .iter()
                 .map(|item| {
                     let text = item.field("text")?.as_str()?;
-                    if text.is_empty() || text.len() > 1024 || text.chars().any(char::is_control) {
+                    if text.is_empty()
+                        || text.encode_utf16().count() > 512
+                        || text.chars().any(char::is_control)
+                    {
                         return Err(ProtocolError::Invalid);
                     }
                     Ok(text.to_owned())
@@ -175,7 +178,9 @@ pub fn parse_response(payload: &[u8]) -> Result<ClientResponse, ProtocolError> {
             let commit_cursor_back = value.number_or("commit_cursor_back", 0)?;
             if preedit.chars().any(char::is_control)
                 || commit.as_deref().is_some_and(|s| {
-                    !preedit.is_empty() || s.len() > 2048 || s.chars().any(char::is_control)
+                    !preedit.is_empty()
+                        || s.encode_utf16().count() > 512
+                        || s.chars().any(char::is_control)
                 })
             {
                 return Err(ProtocolError::Invalid);
@@ -646,6 +651,28 @@ mod tests {
                 id: 6,
                 message: "unsupported protocol version 99".into(),
             }
+        );
+    }
+
+    #[test]
+    fn protocol_limits_are_in_utf16_units_not_utf8_bytes() {
+        let preedit = "你".repeat(512);
+        let frame = |text: &str| {
+            format!(
+                r#"{{"op":"update","v":1,"id":2,"preedit":"{preedit}","candidates":[{{"text":"{text}"}}],"commit":null,"consumed":true}}"#
+            )
+        };
+        assert!(parse_response(frame(&preedit).as_bytes()).is_ok());
+        assert_eq!(
+            parse_response(frame(&"𠀀".repeat(257)).as_bytes()),
+            Err(ProtocolError::Invalid)
+        );
+        let commit = format!(
+            r#"{{"op":"update","v":1,"id":3,"preedit":"","candidates":[],"commit":"{preedit}x","consumed":true}}"#
+        );
+        assert_eq!(
+            parse_response(commit.as_bytes()),
+            Err(ProtocolError::Invalid)
         );
     }
 

@@ -27,3 +27,6 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 The Chinese punctuation mappings, quote and pair rules, numeric exceptions,
 and ASCII full-width conversion in src/punctuation.rs are original Graver
 rules. No third-party punctuation table or input method data was imported.
+
+The address triggers and mixed-case composition rules in src/pinyin.rs
+were written for Graver, without any external lexicon or network service.

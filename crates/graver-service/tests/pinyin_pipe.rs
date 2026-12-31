@@ -97,6 +97,93 @@ fn punctuation_and_numbers_survive_the_handwritten_protocol() {
     });
 }
 
+fn replay(session: &mut Session, code: &str) -> graver_tsf::CompositionUpdate {
+    let mut last = None;
+    for (index, ch) in code.char_indices() {
+        let kind = ch
+            .to_digit(10)
+            .map_or(KeyKind::Char(ch), |n| KeyKind::Digit(n as u8));
+        let update = session
+            .key(KeyRequest {
+                shift: ch.is_ascii_uppercase() || matches!(ch, '@' | '?' | ':' | '&'),
+                ..key(kind)
+            })
+            .unwrap();
+        assert!(update.consumed && update.commit.is_none());
+        assert_eq!(update.preedit, &code[..=index]);
+        assert_eq!(update.cursor, index + 1);
+        last = Some(update);
+    }
+    last.unwrap()
+}
+
+#[test]
+fn addresses_and_mixed_case_reach_the_real_service_without_case_folding() {
+    with_session(|session| {
+        for address in [
+            "https://example.org/a?b=1",
+            "a@b.cn",
+            "www.example.org/a-b%20x&y=2",
+        ] {
+            let page = replay(session, address);
+            assert!(page.candidates.is_empty());
+            assert_eq!(
+                session.key(key(KeyKind::Space)).unwrap().commit.as_deref(),
+                Some(address)
+            );
+        }
+        for (code, expected) in [("xiaoCase", "小Case"), ("iPhone", "iPhone")] {
+            let page = replay(session, code);
+            assert_eq!(page.candidates[0], expected);
+            assert_eq!(
+                session.key(key(KeyKind::Space)).unwrap().commit.as_deref(),
+                Some(expected)
+            );
+        }
+        replay(session, "ni@");
+        assert_eq!(
+            session.key(key(KeyKind::Backspace)).unwrap().candidates[0],
+            "你"
+        );
+        assert!(
+            session
+                .key(key(KeyKind::Escape))
+                .unwrap()
+                .preedit
+                .is_empty()
+        );
+    });
+}
+
+#[test]
+fn hundred_key_middle_edit_and_undo_round_trip() {
+    with_session(|session| {
+        let code = "nihao".repeat(24);
+        let page = replay(session, &code);
+        let mut send = |kind| session.key(key(kind)).unwrap();
+        assert_eq!(page.candidates[0], "你好".repeat(24));
+        for _ in 0..60 {
+            send(KeyKind::Left);
+        }
+        assert_eq!(send(KeyKind::Char('x')).cursor, 61);
+        send(KeyKind::Left);
+        assert_eq!(send(KeyKind::Delete).preedit, code);
+        for _ in 0..2 {
+            send(KeyKind::Digit(0));
+            send(KeyKind::Digit(1));
+        }
+        assert_eq!(
+            send(KeyKind::Backspace).preedit,
+            format!("你{}", &code[2..])
+        );
+        assert_eq!(send(KeyKind::Backspace).preedit, code);
+        assert_eq!(
+            send(KeyKind::Space).commit.as_ref(),
+            Some(&page.candidates[0])
+        );
+    });
+}
+
 fn key(kind: KeyKind) -> KeyRequest {
     KeyRequest {
         kind,

@@ -22,6 +22,8 @@ mod punctuation;
 /// Counts for explicitly confirmed entries of the offline dictionary only.
 pub type Frequencies = BTreeMap<String, u32>;
 
+const MAX_PREEDIT_UTF16: usize = 512;
+
 /// Identifier of the scaffold schema used by [`Engine`]. It buffers characters
 /// and commits them. It is not [`pinyin_min`].
 pub const SCHEMA_ID: &str = "latin-buffer";
@@ -163,7 +165,6 @@ impl Engine {
     }
 
     fn handle_key(&mut self, event: KeyEvent) -> Update {
-        const MAX_PREEDIT_UTF16: usize = 512;
         if event.modifiers.ctrl || event.modifiers.alt {
             return self.snapshot(false, None);
         }

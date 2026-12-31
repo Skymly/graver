@@ -430,7 +430,7 @@ fn disabled_punctuation_passes_idle_keys_and_appends_literal_symbols_to_the_high
     });
     for ch in ('!'..='~').filter(char::is_ascii_punctuation) {
         expect_passthrough(&mut e, KeyKind::Char(ch));
-        if !matches!(ch, ';' | '-' | '=' | '[' | ']' | '\'') {
+        if !matches!(ch, ';' | '-' | '=' | '[' | ']' | '\'' | '@') {
             type_code(&mut e, "nihao");
             expect_commit(&mut e, KeyKind::Char(ch), &format!("你好{ch}"), 0);
         }
@@ -491,8 +491,8 @@ fn raw_punctuation_shortcuts_still_navigate_and_edit_the_code() {
     press(&mut e, KeyKind::Char(';'));
     expect_commit(
         &mut e,
-        KeyKind::Char('@'),
-        &format!("{}@", next.candidates[1].text),
+        KeyKind::Char('!'),
+        &format!("{}！", next.candidates[1].text),
         0,
     );
     assert_eq!(type_code(&mut e, "xi'an").preedit, "xi'an");

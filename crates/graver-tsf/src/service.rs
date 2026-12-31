@@ -186,24 +186,47 @@ impl Shared {
         if self.queue.borrow().len() >= 128 {
             return false;
         }
-        let settings = self.settings.get();
-        self.active
-            .set(settings.active_after(self.active.get(), key.kind));
         self.queue.borrow_mut().push_back(key);
+        self.reconcile_activity(&self.visible.borrow());
         self.pump()
     }
 
     fn reconcile_activity(&self, preedit: &str) {
         let settings = self.settings.get();
-        let active = self
-            .queue
-            .borrow()
-            .iter()
-            .fold(!preedit.is_empty(), |active, key| {
-                settings.active_after(active, key.kind)
-            });
+        let queue = self.queue.borrow();
+        let mut active = !preedit.is_empty();
+        // A separator can still be part of the composition. Until the next
+        // reply, keep subsequent digits and shifted symbols in the same queue.
+        let mut address = preedit.contains(['@', ':', '.']);
+        let mut head = preedit.to_owned();
+        for key in self.pending.get().iter().chain(queue.iter()) {
+            if let KeyKind::Char(ch) = key.kind {
+                if active && !address {
+                    address = match ch {
+                        '@' => true,
+                        ':' => {
+                            matches!(head.to_ascii_lowercase().as_str(), "http" | "https" | "ftp")
+                        }
+                        '.' => matches!(
+                            head.to_ascii_lowercase().as_str(),
+                            "www" | "mail" | "news" | "bbs" | "blog"
+                        ),
+                        _ => false,
+                    };
+                }
+                if address {
+                    continue;
+                }
+                head.push(ch);
+            }
+            active = settings.active_after(active, key.kind);
+            if !active {
+                address = false;
+                head.clear();
+            }
+        }
         self.active.set(active);
-        if !active && self.queue.borrow().is_empty() {
+        if !active && queue.is_empty() {
             self.context.take();
         }
     }
@@ -362,6 +385,9 @@ impl Shared {
             self.cancel();
             return;
         }
+        // A subsequent key can arrive while the host defers this edit. Its
+        // prediction starts at this reply, not at the previous visible range.
+        self.visible.replace(update.preedit.clone());
         self.editing.set(true);
         let edit: ITfEditSession = ApplyEdit {
             context: context.clone(),
@@ -846,7 +872,6 @@ impl ITfEditSession_Impl for ApplyEdit_Impl {
             }
             if self.epoch == self.shared.epoch.get() {
                 self.shared.editing.set(false);
-                self.shared.visible.replace(self.update.preedit.clone());
                 self.shared.reconcile_activity(&self.update.preedit);
                 if result.is_err() || self.shared.idle.borrow().is_none() || !self.shared.pump() {
                     self.shared.cancel();
@@ -1107,6 +1132,7 @@ impl InputSettings {
                     PreviewKey::Editing
                 }
             }
+            KeyKind::Char('A'..='Z') => PreviewKey::Editing,
             _ if key.shift => PreviewKey::Other,
             KeyKind::Char('a'..='z') => PreviewKey::Char,
             KeyKind::Up
@@ -1141,7 +1167,7 @@ impl InputSettings {
     fn active_after(self, active: bool, kind: KeyKind) -> bool {
         match kind {
             KeyKind::Char('a'..='z') => active || !self.full_width,
-            KeyKind::Char(';' | '-' | '=' | '[' | ']' | '\'') => active,
+            KeyKind::Char('A'..='Z' | ';' | '-' | '=' | '[' | ']' | '\'') => active,
             KeyKind::Char(_) | KeyKind::Escape | KeyKind::Enter => false,
             _ => active,
         }
@@ -1665,6 +1691,50 @@ mod tests {
         for vk in [VK_LEFT, VK_RETURN, VK_DELETE, VK_BACK, VK_PRIOR] {
             let key = map_virtual_key(vk.0.into(), true, false, false);
             assert_eq!(wide.predict(true, &key), Prediction::Pass);
+        }
+    }
+
+    #[test]
+    fn shifted_letters_only_extend_a_composition_and_addresses_survive_queued_keys() {
+        let settings = InputSettings::default();
+        let key = map_virtual_key(0x43, true, false, false);
+        assert_eq!(settings.predict(false, &key), Prediction::Pass);
+        assert_eq!(settings.predict(true, &key), Prediction::Eat);
+        for (ctrl, alt) in [(true, false), (false, true)] {
+            assert_eq!(
+                settings.predict(true, &KeyRequest { ctrl, alt, ..key }),
+                Prediction::Pass
+            );
+        }
+        for code in [
+            "https://example.org/a?b=1",
+            "www.3.org",
+            "a@b.cn",
+            "xiaoCase",
+            "iPhone",
+        ] {
+            let shared = Shared::default();
+            let mut keys = code.chars().map(|ch| KeyRequest {
+                kind: ch
+                    .to_digit(10)
+                    .map_or(KeyKind::Char(ch), |n| KeyKind::Digit(n as u8)),
+                shift: ch.is_ascii_uppercase() || matches!(ch, ':' | '?' | '@'),
+                ctrl: false,
+                alt: false,
+            });
+            shared.pending.set(keys.next());
+            shared.active.set(true);
+            for key in keys {
+                assert_eq!(
+                    settings.predict(shared.active.get(), &key),
+                    Prediction::Eat,
+                    "{code} {key:?}"
+                );
+                assert!(shared.enqueue(key));
+                assert!(shared.active.get(), "{code} {key:?}");
+            }
+            assert!(shared.enqueue(map_virtual_key(0x0d, false, false, false)));
+            assert!(!shared.active.get());
         }
     }
 

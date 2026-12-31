@@ -1,8 +1,41 @@
 use crate::dictionary::{Choice, choices, single_characters};
-use crate::{Frequencies, Input, KeyKind, PhraseBook, Update, punctuation};
+use crate::{
+    Candidate, Frequencies, Input, KeyKind, MAX_PREEDIT_UTF16, PhraseBook, Update, punctuation,
+};
 use std::{cmp::Reverse, sync::Arc};
 
-const MAX_CODE: usize = 128;
+// Leave room for a closing pair or a two-unit punctuation mark.
+const MAX_CODE: usize = MAX_PREEDIT_UTF16 - 2;
+
+// The editable code is ASCII. Derive the mode after each edit so deleting a
+// trigger (even in the middle) never leaves stale literal or mixed state.
+fn address(code: &str) -> bool {
+    code.bytes()
+        .any(|ch| !ch.is_ascii_alphabetic() && ch != b'\'')
+}
+
+fn address_char(code: &str, cursor: usize, kind: KeyKind) -> Option<char> {
+    let ch = match kind {
+        KeyKind::Char(ch) => ch,
+        KeyKind::Digit(n @ 0..=9) => char::from(b'0' + n),
+        _ => return None,
+    };
+    let head = &code[..cursor];
+    let begins = match ch {
+        '@' => true,
+        ':' => ["http", "https", "ftp"]
+            .iter()
+            .any(|s| head.eq_ignore_ascii_case(s)),
+        '.' => ["www", "mail", "news", "bbs", "blog"]
+            .iter()
+            .any(|s| head.eq_ignore_ascii_case(s)),
+        _ => false,
+    };
+    (begins
+        || ((ch.is_ascii_alphanumeric() || "-._~:/?#[]@!$&'()*+,;=%".contains(ch))
+            && address(code)))
+    .then_some(ch)
+}
 
 #[derive(Debug)]
 pub(super) struct Pinyin {
@@ -52,7 +85,17 @@ impl Pinyin {
 
     fn refresh(&mut self) {
         self.singles = false;
-        self.choices = choices(&self.code, self.correct_gn, self.fuzzy_retroflex);
+        self.active = 0;
+        if self.code.is_empty() || address(&self.code) {
+            self.choices.clear();
+            return;
+        }
+        let split = self
+            .code
+            .find(|c: char| c.is_ascii_uppercase())
+            .unwrap_or(self.code.len());
+        let (pinyin, suffix) = self.code.split_at(split);
+        self.choices = choices(pinyin, self.correct_gn, self.fuzzy_retroflex);
         if let Some(counts) = &self.counts
             && !counts.is_empty()
             && self.choices.len() > 1
@@ -69,13 +112,51 @@ impl Pinyin {
                 })
             });
         }
-        self.phrases.apply(&self.code, &mut self.choices);
-        self.active = 0;
+        self.phrases.apply(pinyin, &mut self.choices);
+        if !suffix.is_empty() {
+            self.choices.retain_mut(|item| {
+                if item.used != split {
+                    return false;
+                }
+                item.used = self.code.len();
+                item.exact = false;
+                item.candidate.text.push_str(suffix);
+                item.candidate.text != self.code
+            });
+            self.choices.insert(
+                1.min(self.choices.len()),
+                Choice {
+                    candidate: Candidate {
+                        text: self.code.clone(),
+                        comment: String::new(),
+                    },
+                    used: self.code.len(),
+                    exact: false,
+                },
+            );
+        }
+        let available = self.expansion_budget();
+        self.choices
+            .retain(|item| item.candidate.text.encode_utf16().count() <= available + item.used);
+    }
+
+    fn expansion_budget(&self) -> usize {
+        // Count both forms of every segment so undo is always possible.
+        MAX_CODE
+            - self.code.len()
+            - self
+                .segments
+                .iter()
+                .map(|(s, text)| s.len().max(text.encode_utf16().count()))
+                .sum::<usize>()
+    }
+
+    fn mixed(&self) -> bool {
+        self.code.bytes().any(|ch| ch.is_ascii_uppercase())
     }
 
     fn insert(&mut self, ch: char) {
-        let len = self.code.len() + self.segments.iter().map(|(s, _)| s.len()).sum::<usize>();
-        if len < MAX_CODE {
+        if self.expansion_budget() > 0 {
             self.code.insert(self.cursor, ch);
             self.cursor += 1;
             self.refresh();
@@ -145,6 +226,10 @@ impl Pinyin {
                     consumed = true;
                 }
             }
+            Input::Key(key) if let Some(ch) = address_char(&self.code, self.cursor, key.kind) => {
+                self.insert(ch);
+                consumed = true;
+            }
             Input::Key(key) => {
                 consumed = true;
                 let kind = match key.kind {
@@ -155,7 +240,7 @@ impl Pinyin {
                 };
                 match kind {
                     KeyKind::Char(ch)
-                        if ch.is_ascii_lowercase() || (ch == '\'' && self.cursor > 0) =>
+                        if ch.is_ascii_alphabetic() || (ch == '\'' && self.cursor > 0) =>
                     {
                         self.insert(ch);
                     }
@@ -201,15 +286,23 @@ impl Pinyin {
                         self.reset();
                     }
                     KeyKind::Digit(0) if self.singles => self.refresh(),
+                    KeyKind::Digit(0) if self.mixed() => {}
                     KeyKind::Digit(0) => {
-                        let choices = single_characters(&self.code);
+                        let mut choices = single_characters(&self.code);
+                        let available = self.expansion_budget();
+                        choices.retain(|item| {
+                            item.candidate.text.encode_utf16().count() <= available + item.used
+                        });
                         if !choices.is_empty() {
                             self.singles = true;
                             self.choices = choices;
                             self.active = 0;
                         }
                     }
-                    KeyKind::Backspace if !self.segments.is_empty() => {
+                    KeyKind::Backspace
+                        if !self.segments.is_empty()
+                            && (self.cursor == 0 || (!address(&self.code) && !self.mixed())) =>
+                    {
                         let (code, _) = self.segments.pop().unwrap();
                         self.code.insert_str(0, &code);
                         self.cursor += code.len();

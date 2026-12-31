@@ -286,6 +286,19 @@ try
         verify replay Ipc.defaults
         check ((run (client.ReadPhrases())).Source = "") "deleted phrase reappeared"
         run (client.Save learning) |> ignore
+        for code, expected in ["https://example.org/a?b=1", "https://example.org/a?b=1"; "a@b.cn", "a@b.cn"; "xiaoCase", "小Case"; "iPhone", "iPhone"] do
+            let page = replay code
+            check (page.GetProperty("preedit").GetString() = code) $"lost raw input: {code}"
+            press (key "space") |> committed expected 0
+        let longCode = String.replicate 24 "nihao"
+        replay longCode |> ignore
+        for _ in 1..60 do press (key "left") |> ignore
+        press (printable 'x') |> ignore
+        press (key "left") |> ignore
+        check ((press (key "delete")).GetProperty("preedit").GetString() = longCode) "long input reordered"
+        press (key "space") |> committed (String.replicate 24 "你好") 0
+        check (run (client.LearningCount()) = 0) "address, mixed case or generated sentence learned"
+        printfn "Address, mixed-case and 120-key editing replay passed"
         let initial = run (client.ReadPhrases())
         let custom = run (client.SavePhrases(initial.Revision, phrase))
         replay "grv" |> ignore
