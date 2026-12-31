@@ -22,7 +22,7 @@
 
 ## 构建
 
-需要 Rust 1.98 和 .NET 10。
+使用 Rust 1.98.1（两个 MSVC 目标）、.NET 10 和 Python 3.12。[本地门禁](AGENTS.md)与 CI 顺序一致。
 
 ```powershell
 cargo test --workspace
@@ -40,7 +40,9 @@ dotnet run --project Graver.UI
 
 每个管道连接有自己的组字会话。TSF 选择 `start_pinyin`，旧客户端保留 `latin-buffer`。按住 Ctrl 或 Alt 的键交还宿主。管道只授予当前用户，并拒绝远程客户端。
 
-设置支持每页 3–9 项、横竖排、平翘舌模糊音、`gn` 纠错和默认关闭的词频学习。自定义短语格式为 `编码=位置,文本`。设置、短语、各自的备份和可选词频以明文存放在 `%LOCALAPPDATA%\Graver`。恢复默认设置不会删除短语和词频。
+设置可选全拼、小鹤、微软 2003、自然码、搜狗、智能 ABC 或自定义双拼。支持每页 3 至 9 项、横竖排、11 组模糊音、`gn` 纠错、翻页键、二三选、中文标点、全角、配对和繁体输出。离线回放覆盖 `xiaoCase`、`https://example.org/a?b=1` 和百键长句。全拼下 `v(12+3)*4/2` 得到 `30`，`v1` 至 `v9` 显示符号组，移动亮选或翻页后再用数字选符号。
+
+`%LOCALAPPDATA%\Graver` 使用本地明文。短语用 `编码=位置,文本`，分类词库每行用 Tab 分隔全拼编码、词面和可选频次。可移动固顶项和单删学习记录。学习默认关闭。JSON 迁移包会替换设置、短语、固顶和自定义双拼，**导入后关闭学习**，不含词频、分类词库或启动项。迁移包可能包含私人短语，见[数据格式和限制](docs/architecture/overview.md)。
 
 ## 开发包
 
@@ -48,9 +50,10 @@ dotnet run --project Graver.UI
 rustup target add i686-pc-windows-msvc
 .\tools\package-dev.ps1
 dotnet fsi tools/settings-test.fsx
+.\tools\verify-package.ps1 -Archive .\target\Graver-dev-YYYYMMDD-HHMMSS.zip
 ```
 
-在 x64 Windows 上生成未签名的 `target\Graver-dev-*.zip`，包含运行时、设置、服务、x64/x86 DLL 和[词库声明](crates/graver-engine/data/NOTICE.txt)。解压后打开 `app\Graver.UI.exe` → 本机服务 → 启动并连接。登录启动需主动开启。另在测试机按[开发包说明](tools/package-readme.md)以管理员权限注册或注销。尚无签名安装器、原地升级，也未全面对齐 QQ 拼音，见[功能矩阵](docs/product/feature-parity.md)。
+将示例 ZIP 名替换成构建输出，保留同名暂存目录。验测检查 CRC、文件内容、两种 DLL 的机器类型和 COM 导出、[词库声明](crates/graver-engine/data/NOTICE.txt)，再运行解压出的服务，不注册 DLL。开发包未签名，登录启动、[安装卸载](tools/package-readme.md)、物理按键和鼠标只在可还原的独立 VM 验收，见[功能矩阵](docs/product/feature-parity.md)。
 
 ## 不要做的事
 

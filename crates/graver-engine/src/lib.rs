@@ -30,6 +30,14 @@ pub type Frequencies = BTreeMap<String, u32>;
 pub type PinnedWords = BTreeMap<String, Vec<String>>;
 pub type DictionaryWords = BTreeMap<String, Vec<String>>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MenuTarget<'a> {
+    pub code: &'a str,
+    pub word: &'a str,
+    pub pinned: bool,
+    pub learned: bool,
+}
+
 const MAX_PREEDIT_UTF16: usize = 512;
 
 /// Identifier of the scaffold schema used by [`Engine`]. It buffers characters
@@ -205,6 +213,19 @@ impl Engine {
 
     pub fn number_select(&self) -> bool {
         self.pinyin.as_ref().is_some_and(|p| p.number_select)
+    }
+
+    /// Resolve a one-based page row against the current unconverted reading.
+    pub fn menu_target(&self, row: u8) -> Option<MenuTarget<'_>> {
+        self.pinyin.as_ref()?.menu_target(row)
+    }
+
+    pub fn refresh_ranking(
+        &mut self,
+        pins: Arc<PinnedWords>,
+        counts: Arc<Frequencies>,
+    ) -> Option<Update> {
+        self.pinyin.as_mut()?.refresh_ranking(pins, counts)
     }
 
     /// The storage token distinguishes a word from a later re-learning after

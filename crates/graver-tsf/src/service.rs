@@ -117,6 +117,7 @@ struct Shared {
     active: Cell<bool>,
     editing: Cell<bool>,
     visible: RefCell<String>,
+    anchor: Cell<Option<RECT>>,
     language: RefCell<Language>,
     settings: Cell<InputSettings>,
     shift: Cell<bool>,
@@ -185,6 +186,7 @@ impl Shared {
         self.shift.set(false);
         self.settings.set(InputSettings::default());
         self.visible.borrow_mut().clear();
+        self.anchor.set(None);
         self.pending.set(None);
         self.waiting.take();
         self.idle.take();
@@ -368,13 +370,25 @@ impl Shared {
 
     fn notify(self: &Rc<Self>, sink: &ITfCompositionSink, click: Option<KeyKind>) {
         if let Some(kind) = click {
-            if self.active.get() && self.pending.get().is_none() && !self.editing.get() {
-                self.enqueue(KeyRequest {
+            if [VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN]
+                .iter()
+                .any(|vk| key_down(vk.0))
+            {
+                return;
+            }
+            if self.active.get()
+                && self.pending.get().is_none()
+                && !self.editing.get()
+                && self.queue.borrow().is_empty()
+                && !self.finishing()
+                && !self.enqueue(KeyRequest {
                     kind,
                     shift: false,
                     ctrl: false,
                     alt: false,
-                });
+                })
+            {
+                self.cancel();
             }
             return;
         }
@@ -399,6 +413,22 @@ impl Shared {
             self.idle.replace(Some(connection));
         }
         let Some(mut decision) = decision else { return };
+        if key.is_some_and(|key| key.kind.menu_action()) {
+            // Only redraw at the last measured caret. No edit session, literal
+            // fallback or key replay may be caused by a context action.
+            if self.idle.borrow().is_none() {
+                self.cancel();
+                return;
+            }
+            if let (Some(panel), Some(anchor)) = (self.panel(), self.anchor.get()) {
+                panel.show(anchor, &update);
+            }
+            self.reconcile_activity(&update.preedit);
+            if !self.pump() {
+                self.cancel();
+            }
+            return;
+        }
         if key.is_some_and(|key| key.kind == KeyKind::UndoLearning) {
             // A notification can never request an edit on the host document.
             if self.idle.borrow().is_some() {
@@ -1036,6 +1066,7 @@ fn set_preedit(
                 return Ok(());
             }
         }
+        shared.anchor.set(Some(rect));
         panel.show(rect, update);
     }
     Ok(())
@@ -1048,6 +1079,7 @@ fn finish(
     text: &str,
     cursor_back: usize,
 ) -> windows_core::Result<()> {
+    shared.anchor.set(None);
     if let Some(panel) = shared.panel() {
         panel.hide();
     }
@@ -1612,6 +1644,62 @@ mod tests {
             alt: false,
         });
         assert_eq!(decision, KeyDecision::ReturnToHost);
+    }
+
+    #[test]
+    fn context_action_requires_a_live_row_and_cannot_commit_a_reply() {
+        let name = unique_pipe_name("Menu");
+        let ready = AtomicBool::new(false);
+        let seen = Mutex::new(Vec::new());
+        let replies=[
+            r#"{"op":"update","v":1,"id":1,"preedit":"s","candidates":[{"text":"時","can_pin":true}],"commit":null,"consumed":true}"#,
+            r#"{"op":"update","v":1,"id":2,"preedit":"s","candidates":[{"text":"時","pinned":true}],"commit":null,"consumed":true}"#,
+            r#"{"op":"update","v":1,"id":3,"preedit":"","candidates":[],"commit":"unexpected","consumed":true}"#,
+        ].map(|json|crate::protocol::encode_frame(json.as_bytes()).unwrap());
+        thread::scope(|scope| {
+            let server = scope.spawn(|| stub_script(&name, &ready, &seen, &replies));
+            wait_ready(&server, &ready);
+            let mut connection = Connection::new(&name);
+            connection.activate_session();
+            let key = |kind| KeyRequest {
+                kind,
+                shift: false,
+                ctrl: false,
+                alt: false,
+            };
+            assert_eq!(
+                connection.handle_key(key(KeyKind::Char('s'))),
+                KeyDecision::UpdatePreedit("s".into())
+            );
+            for request in [
+                key(KeyKind::Pin(0)),
+                key(KeyKind::Pin(2)),
+                key(KeyKind::Unpin(1)),
+                key(KeyKind::Forget(1)),
+                KeyRequest {
+                    ctrl: true,
+                    ..key(KeyKind::Pin(1))
+                },
+                KeyRequest {
+                    alt: true,
+                    ..key(KeyKind::Pin(1))
+                },
+                key(KeyKind::Pin(1)),
+            ] {
+                assert_eq!(connection.handle_key(request), KeyDecision::ReturnToHost);
+                assert!(connection.session_open());
+            }
+            assert_eq!(
+                connection.handle_key(key(KeyKind::Unpin(1))),
+                KeyDecision::ReturnToHost
+            );
+            assert!(!connection.session_open());
+            server.join().unwrap();
+        });
+        let bytes = seen.lock().unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert_eq!(text.matches("\"kind\":\"pin\"").count(), 1);
+        assert_eq!(text.matches("\"kind\":\"unpin\"").count(), 1);
     }
 
     #[test]

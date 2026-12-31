@@ -23,8 +23,8 @@ mod service;
 pub use client::{ClientError, IO_TIMEOUT_MS, Session};
 pub use decision::{KeyDecision, KeyModifiers, PreviewKey, decide_key, preview_eaten};
 pub use protocol::{
-    ClientRequest, ClientResponse, CompositionUpdate, KeyKind, KeyRequest, PIPE_NAME,
-    PROTOCOL_VERSION, ProtocolError,
+    CandidateActions, ClientRequest, ClientResponse, CompositionUpdate, KeyKind, KeyRequest,
+    PIPE_NAME, PROTOCOL_VERSION, ProtocolError,
 };
 
 use core::ffi::c_void;

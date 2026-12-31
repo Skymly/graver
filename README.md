@@ -22,7 +22,7 @@ The text service CLSID is fixed in `crates/graver-tsf`. Do not change it before 
 
 ## Build
 
-Requires Rust 1.98 and .NET 10.
+Use Rust 1.98.1 (both MSVC targets), .NET 10 and Python 3.12. The [local checks](AGENTS.md) follow CI order.
 
 ```powershell
 cargo test --workspace
@@ -40,7 +40,9 @@ dotnet run --project Graver.UI
 
 Each connection has its own composition. TSF selects `start_pinyin`; older clients keep `latin-buffer`. `Ctrl` and `Alt` combinations pass through. The pipe is restricted to the current user and rejects remote clients.
 
-Settings control 3–9 candidates, orientation, fuzzy initials, `gn` correction and optional frequency learning (off by default). Custom phrases use `code=rank,text`. Settings, phrases, their backups and optional word counts are local plaintext in `%LOCALAPPDATA%\Graver`. Resetting settings does not delete phrases or counts.
+Choose full Pinyin or one of five double-Pinyin layouts, or edit a layout. Settings cover 11 fuzzy pairs, `gn` correction, 3 to 9 candidates, paging keys, Chinese punctuation, paired marks, full-width characters and traditional output. Try `xiaoCase`, `https://example.org/a?b=1` or `v(12+3)*4/2` in the [offline replays](docs/testing/acceptance.md). In full Pinyin, `v1` through `v9` show symbol groups. Navigate before using a number to select.
+
+`%LOCALAPPDATA%\Graver` stores local plaintext. Use `code=rank,text` for phrases and tab-separated code, word and optional frequency for category dictionaries. You can reorder pinned candidates and delete individual learned entries. Learning is off by default. A JSON transfer replaces settings, phrases, pins and the custom layout, **disables learning**, and excludes learned counts, dictionary packs and startup preferences. Treat the file as private. See [data formats and limits](docs/architecture/overview.md).
 
 ## Test Bundle
 
@@ -48,9 +50,10 @@ Settings control 3–9 candidates, orientation, fuzzy initials, `gn` correction 
 rustup target add i686-pc-windows-msvc
 .\tools\package-dev.ps1
 dotnet fsi tools/settings-test.fsx
+.\tools\verify-package.ps1 -Archive .\target\Graver-dev-YYYYMMDD-HHMMSS.zip
 ```
 
-On x64 Windows the unsigned `target\Graver-dev-*.zip` includes the runtime, settings, service, x64/x86 DLLs and [dictionary notice](crates/graver-engine/data/NOTICE.txt). Extract it and open `app\Graver.UI.exe` → 本机服务 → 启动并连接. Login startup is opt-in. [Registration and removal](tools/package-readme.md) are separate administrator steps on a test machine. There is no signed installer, in-place upgrade or full QQ Pinyin parity. See the [feature matrix](docs/product/feature-parity.md).
+Use the ZIP name printed by the build and keep its staging directory. Verification checks CRCs, binary contents, DLL types, COM exports and the [data notice](crates/graver-engine/data/NOTICE.txt), then tests the extracted service. It does not register the DLLs. The x64 Windows bundle is unsigned. Test [registration and removal](tools/package-readme.md), login startup, physical keys and mouse behavior only in a disposable VM. The [matrix](docs/product/feature-parity.md) distinguishes offline checks from host acceptance.
 
 ## Do Not
 

@@ -123,6 +123,38 @@ fn pinning_a_fuzzy_word_cannot_make_it_exact_or_learnable() {
 }
 
 #[test]
+fn context_action_targets_a_page_row_not_a_rendered_or_fuzzy_candidate() {
+    let mut e = Engine::pinyin();
+    e.configure_pinyin(3, false, false);
+    e.set_traditional(true);
+    e.set_learning(Some(Arc::new([("时".into(), 7)].into())), true);
+    assert_eq!(spell(&mut e, "shi")[1], "時");
+    assert!(e.menu_target(0).is_none() && e.menu_target(4).is_none());
+    let row = e.menu_target(2).unwrap();
+    assert_eq!(
+        (row.code, row.word, row.learned, row.pinned),
+        ("shi", "时", true, false)
+    );
+    let page = press(&mut e, PageDown);
+    let word = e.menu_target(2).unwrap().word.to_owned();
+    let update = e
+        .refresh_ranking(pinned("shi", &[&word]), Arc::default())
+        .unwrap();
+    assert_eq!(update.page, page.page);
+    assert_eq!(update.preedit, "shi");
+    assert!(update.commit.is_none());
+    press(&mut e, PageUp);
+    assert!(e.menu_target(1).unwrap().pinned);
+    assert_eq!(e.menu_target(1).unwrap().word, word);
+    press(&mut e, Escape);
+    spell(&mut e, "v1");
+    assert!(e.menu_target(1).is_none());
+    press(&mut e, Escape);
+    spell(&mut e, "iPhone");
+    assert!(e.menu_target(1).is_none());
+}
+
+#[test]
 fn traditional_output_and_pins_apply_to_raw_double_pinyin_keys() {
     let mut engine = Engine::pinyin();
     engine.set_shuangpin(graver_engine::ShuangpinScheme::preset("xiaohe"));

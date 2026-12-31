@@ -22,7 +22,7 @@
 
 ## ビルド
 
-Rust 1.98 と .NET 10 が必要です。
+Rust 1.98.1（両方の MSVC ターゲット）、.NET 10、Python 3.12 を使用します。検証の順序は [AGENTS.md](AGENTS.md) に記載しています。
 
 ```powershell
 cargo test --workspace
@@ -40,7 +40,9 @@ dotnet run --project Graver.UI
 
 変換セッションは接続ごとに独立しています。TSF は `start_pinyin` を選択し、旧クライアントは `latin-buffer` を使用します。`Ctrl` や `Alt` を押しながらのキー入力はホストに返します。パイプは現在のユーザーのみに許可され、リモートクライアントは拒否されます。
 
-候補数（3～9）、縦横表示、そり舌音のあいまい検索、`gn` 補正、学習（初期状態では無効）を設定できます。定型句は `コード=順位,テキスト` 形式です。設定、定型句、両者のバックアップ、任意の使用回数は `%LOCALAPPDATA%\Graver` に平文で保存されます。設定をリセットしても定型句と使用回数は削除されません。
+全拼、5 種類の双拼配列、独自の配列を選べます。候補数（3～9）、縦横表示、11 組のあいまい検索、`gn` 補正、ページ切り替え、括弧の補完、全角入力、繁体字出力を設定できます。オフラインのテストには `xiaoCase`、URL、長文を含みます。全拼で `v(12+3)*4/2` の結果は `30` です。`v1` から `v9` で記号の一覧を開き、候補やページを移動した後に数字で選択できます。
+
+`%LOCALAPPDATA%\Graver` に平文で保存します。定型句は `コード=順位,テキスト` 形式です。分野別辞書は全拼、単語、任意の頻度をタブで区切ります。候補の固定順を変更し、学習履歴を 1 件ずつ削除できます。学習は初期状態で無効です。JSON の移行は設定、定型句、固定候補、独自の双拼配列を置き換え、**学習を無効にします**。学習履歴、分野別辞書、ログイン時の起動設定は移行しません。[データ形式と制限](docs/architecture/overview.md)を確認し、定型句を含むファイルは安全に保管してください。
 
 ## 開発用パッケージ
 
@@ -48,9 +50,10 @@ dotnet run --project Graver.UI
 rustup target add i686-pc-windows-msvc
 .\tools\package-dev.ps1
 dotnet fsi tools/settings-test.fsx
+.\tools\verify-package.ps1 -Archive .\target\Graver-dev-YYYYMMDD-HHMMSS.zip
 ```
 
-x64 Windows 用の未署名 `target\Graver-dev-*.zip` にランタイム、設定画面、サービス、x64/x86 DLL、[辞書の権利表記](crates/graver-engine/data/NOTICE.txt) が含まれます。展開後 `app\Graver.UI.exe` → 本机服务 → 启动并连接 を選択します。ログイン時の起動は任意です。登録・解除はテスト機で管理者として[手順書](tools/package-readme.md)に従って実行します。署名済みインストーラー、上書き更新、QQ 拼音の全機能は未提供です。[機能比較](docs/product/feature-parity.md)を参照してください。
+実際の ZIP 名を指定し、同名の作業ディレクトリを残してください。検証では CRC、ファイル内容、DLL のアーキテクチャと COM エクスポート、[辞書の権利表記](crates/graver-engine/data/NOTICE.txt)を照合してから、展開したサービスをテストします。DLL は登録しません。パッケージは未署名です。ログイン時の起動、[登録と解除](tools/package-readme.md)、キーボードとマウスの操作は復元可能な独立した VM でのみ確認してください。[機能比較](docs/product/feature-parity.md)に検証範囲を記載しています。
 
 ## 禁止事項
 

@@ -39,7 +39,23 @@ pub enum KeyKind {
     Delete,
     Digit(u8),
     Choose(u8),
+    Pin(u8),
+    Unpin(u8),
+    Forget(u8),
     Other,
+}
+
+impl KeyKind {
+    pub(super) fn menu_action(self) -> bool {
+        matches!(self, Self::Pin(_) | Self::Unpin(_) | Self::Forget(_))
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CandidateActions {
+    pub can_pin: bool,
+    pub pinned: bool,
+    pub learned: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +83,7 @@ pub struct CompositionUpdate {
     pub commit_cursor_back: usize,
     pub consumed: bool,
     pub candidates: Vec<String>,
+    pub actions: Vec<CandidateActions>,
     pub comments: Vec<String>,
     pub selected: usize,
     pub page: usize,
@@ -91,6 +108,30 @@ pub struct CompositionUpdate {
     pub number_select: bool,
 }
 
+impl CompositionUpdate {
+    pub(super) fn permits(&self, kind: KeyKind) -> bool {
+        let (KeyKind::Pin(n) | KeyKind::Unpin(n) | KeyKind::Forget(n)) = kind else {
+            return false;
+        };
+        if n == 0
+            || self.preedit.is_empty()
+            || self.v_mode
+            || self.actions.len() != self.candidates.len()
+        {
+            return false;
+        }
+        let Some(row) = self.actions.get(usize::from(n - 1)) else {
+            return false;
+        };
+        match kind {
+            KeyKind::Pin(_) => row.can_pin,
+            KeyKind::Unpin(_) => row.pinned,
+            KeyKind::Forget(_) => row.learned,
+            _ => false,
+        }
+    }
+}
+
 impl Default for CompositionUpdate {
     fn default() -> Self {
         Self {
@@ -100,6 +141,7 @@ impl Default for CompositionUpdate {
             commit_cursor_back: 0,
             consumed: false,
             candidates: Vec::new(),
+            actions: Vec::new(),
             comments: Vec::new(),
             selected: 0,
             page: 0,
@@ -193,6 +235,20 @@ pub fn parse_response(payload: &[u8]) -> Result<ClientResponse, ProtocolError> {
                         return Err(ProtocolError::Invalid);
                     }
                     Ok(text.to_owned())
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let actions = items
+                .iter()
+                .map(|item| {
+                    let flags = CandidateActions {
+                        can_pin: item.bool_or("can_pin", false)?,
+                        pinned: item.bool_or("pinned", false)?,
+                        learned: item.bool_or("learned", false)?,
+                    };
+                    if flags.can_pin && flags.pinned {
+                        return Err(ProtocolError::Invalid);
+                    }
+                    Ok(flags)
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             let comments = items
@@ -313,6 +369,7 @@ pub fn parse_response(payload: &[u8]) -> Result<ClientResponse, ProtocolError> {
                 page,
                 pages,
                 candidates,
+                actions,
                 comments,
                 commit,
                 commit_cursor_back,
@@ -345,6 +402,14 @@ fn encode_key_json(id: u64, key: &KeyRequest) -> String {
         KeyKind::PanelPageDown => out.push_str(r#""panel_page_down""#),
         KeyKind::Tab => out.push_str(r#""tab""#),
         KeyKind::Delete => out.push_str(r#""delete""#),
+        KeyKind::Pin(n) | KeyKind::Unpin(n) | KeyKind::Forget(n) => {
+            let kind = match key.kind {
+                KeyKind::Pin(_) => "pin",
+                KeyKind::Unpin(_) => "unpin",
+                _ => "forget",
+            };
+            let _ = write!(out, r#""{kind}","n":{n}"#);
+        }
         KeyKind::Digit(n) | KeyKind::Choose(n) => {
             if matches!(key.kind, KeyKind::Choose(_)) {
                 out.push_str(r#""choose","n":"#);
@@ -771,6 +836,7 @@ mod tests {
                 commit: Some("ni".into()),
                 consumed: true,
                 candidates: vec!["ni".into()],
+                actions: vec![CandidateActions::default()],
                 comments: vec![String::new()],
                 pages: 1,
                 ..Default::default()
@@ -786,6 +852,42 @@ mod tests {
                 message: "unsupported protocol version 99".into(),
             }
         );
+    }
+
+    #[test]
+    fn menu_rows_require_typed_metadata_and_never_send_display_text() {
+        let frame = |extra: &str| {
+            format!(
+                r#"{{"op":"update","v":1,"id":1,"preedit":"shi","candidates":[{{"text":"時"{extra}}}],"commit":null,"consumed":true}}"#
+            )
+        };
+        let ClientResponse::Update(legacy) = parse_response(frame("").as_bytes()).unwrap() else {
+            panic!()
+        };
+        assert_eq!(legacy.actions, [CandidateActions::default()]);
+        for invalid in [r#", "learned":42"#, r#", "pinned":true,"can_pin":true"#] {
+            assert_eq!(
+                parse_response(frame(invalid).as_bytes()),
+                Err(ProtocolError::Invalid)
+            );
+        }
+        for (kind, tag) in [
+            (KeyKind::Pin(2), "pin"),
+            (KeyKind::Unpin(2), "unpin"),
+            (KeyKind::Forget(2), "forget"),
+        ] {
+            let encoded = encode_key_json(
+                4,
+                &KeyRequest {
+                    kind,
+                    shift: false,
+                    ctrl: false,
+                    alt: false,
+                },
+            );
+            assert!(encoded.contains(&format!(r#""kind":"{tag}","n":2"#)));
+            assert!(!encoded.contains('時'));
+        }
     }
 
     #[test]

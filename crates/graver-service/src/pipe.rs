@@ -699,6 +699,97 @@ mod tests {
     }
 
     #[test]
+    fn menu_actions_refresh_a_live_page_without_committing_preedit_or_learning() {
+        use graver_tsf::{KeyKind::*, KeyRequest};
+        let dir = crate::settings::tests::TestDir::new();
+        let path = dir.0.join("settings-v1.json");
+        let store = Store::load(path.clone());
+        store
+            .save(graver_ipc::Settings {
+                learn: true,
+                traditional: true,
+                fixed_first: true,
+                page_size: 3,
+                ..Default::default()
+            })
+            .unwrap();
+        let name = unique_pipe_name("Menu");
+        let mut pipe = create_pipe(&name).unwrap();
+        let client = graver_tsf::Session::connect(&name).unwrap();
+        connect(&mut pipe).unwrap();
+        thread::scope(|scope| {
+            let server = scope.spawn(|| session(&mut pipe, &store, TIMEOUTS));
+            let mut client = client;
+            client.start_pinyin().unwrap();
+            for ch in "shi".chars() {
+                press(&mut client, Char(ch));
+            }
+            assert_eq!(press(&mut client, Digit(2)).commit.as_deref(), Some("時"));
+            for ch in "shi".chars() {
+                press(&mut client, Char(ch));
+            }
+            for (kind, ctrl, alt) in [
+                (Pin(0), false, false),
+                (Forget(4), false, false),
+                (Pin(2), true, false),
+                (Forget(2), false, true),
+                (Unpin(2), false, false),
+            ] {
+                assert!(matches!(
+                    client.key(KeyRequest {
+                        kind,
+                        ctrl,
+                        alt,
+                        shift: false
+                    }),
+                    Err(graver_tsf::ClientError::Rejected(_))
+                ));
+            }
+            assert!(store.pinned().entries.is_empty());
+            assert_eq!(store.learning.snapshot().get("时"), Some(&1));
+            for (kind, first, pinned, learned) in [
+                (Pin(2), "時", true, true),
+                (Forget(1), "時", true, false),
+                (Unpin(1), "是", false, false),
+            ] {
+                let reply = press(&mut client, kind);
+                assert!(reply.consumed && reply.commit.is_none());
+                assert_eq!(reply.preedit, "shi");
+                assert_eq!(reply.cursor, 3);
+                assert_eq!(reply.candidates[0], first);
+                assert_eq!(
+                    (reply.actions[0].pinned, reply.actions[0].learned),
+                    (pinned, learned)
+                );
+            }
+            let page = press(&mut client, PageDown);
+            assert!(page.actions[1].can_pin);
+            let reply = press(&mut client, Pin(2));
+            assert_eq!(reply.page, 1);
+            assert!(reply.commit.is_none());
+            assert_eq!(press(&mut client, PageUp).candidates[0], page.candidates[1]);
+            assert!(press(&mut client, Escape).preedit.is_empty());
+            for ch in "v1".chars() {
+                press(&mut client, Char(ch));
+            }
+            assert!(
+                client
+                    .key(KeyRequest {
+                        kind: Pin(1),
+                        ctrl: false,
+                        alt: false,
+                        shift: false
+                    })
+                    .is_err()
+            );
+            drop(client);
+            server.join().unwrap().unwrap();
+        });
+        assert!(store.learning.snapshot().is_empty());
+        assert_eq!(Store::load(path).pinned().entries, store.pinned().entries);
+    }
+
+    #[test]
     fn traditional_output_disambiguates_words_on_the_wire() {
         use graver_tsf::KeyKind::*;
         with_pinyin(

@@ -654,6 +654,21 @@ let checkPinRecovery replay press (words: string array) =
     execute vm.ClearCommand
     check (not vm.ConfirmingClear && vm.Learned.Length = 0 && run (client.LearningCount()) = 0) "cleared list still visible"
     printfn "Traditional candidates and commits, pin precedence, revision recovery, single deletion and learning undo passed"
+    let action kind index =
+        let update = press (JsonSerializer.Serialize({| kind = kind; n = index |}))
+        check (update.GetProperty("consumed").GetBoolean() && update.GetProperty("commit").ValueKind = JsonValueKind.Null &&
+               update.GetProperty("preedit").GetString() = "shi" && update.GetProperty("cursor").GetInt32() = 3) "context action edited text"
+        update.GetProperty("candidates")[0]
+    checkRank replay words
+    press (digit 2) |> committed words[1] 0
+    checkRank replay [| words[1]; words[0] |]
+    let first = action "pin" 1
+    check (first.GetProperty("pinned").GetBoolean() && first.GetProperty("learned").GetBoolean()) "menu pin did not refresh actions"
+    let forgotten = action "forget" 1
+    execute vm.ListLearningCommand
+    check (forgotten.GetProperty("pinned").GetBoolean() && vm.Learned.Length = 0) "menu forget changed pin or retained count"
+    check ((action "unpin" 1).GetProperty("text").GetString() = words[0] && (run (client.ReadPinned())).Entries.Length = 0) "menu unpin did not restore base order"
+    printfn "Candidate menu pin, forget and unpin refreshed the same preedit without a commit"
 
 module Offline =
     let settings = { Ipc.defaults with page_size = 9; vertical = true; shuangpin_scheme = "custom" }

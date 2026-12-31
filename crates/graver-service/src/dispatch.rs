@@ -298,6 +298,27 @@ fn dispatch_at(engine: &mut Engine, request: Request, store: &Store, now: Instan
             let update = engine.handle(Input::Reset);
             update_response(id, update, store.snapshot().0, engine)
         }
+        Request::Key {
+            id,
+            key:
+                key @ KeyMessage {
+                    kind:
+                        KeyKindMessage::Pin { .. }
+                        | KeyKindMessage::Unpin { .. }
+                        | KeyKindMessage::Forget { .. },
+                    ..
+                },
+            ..
+        } => {
+            let Some(update) = menu(engine, key, store) else {
+                return Response::Error {
+                    v: PROTOCOL_VERSION,
+                    id,
+                    message: "candidate:unavailable".into(),
+                };
+            };
+            update_response(id, update, store.snapshot().0, engine)
+        }
         Request::Key { id, key, .. } => {
             let settings = if engine.preedit().is_empty() {
                 let snapshot = store.composition();
@@ -368,6 +389,43 @@ fn dispatch_at(engine: &mut Engine, request: Request, store: &Store, now: Instan
     }
 }
 
+fn menu(engine: &mut Engine, key: KeyMessage, store: &Store) -> Option<Update> {
+    use KeyKindMessage::{Forget, Pin, Unpin};
+    if key.ctrl || key.alt || key.shift {
+        return None;
+    }
+    let (Pin { n } | Unpin { n } | Forget { n }) = key.kind else {
+        return None;
+    };
+    let target = engine.menu_target(n)?;
+    match key.kind {
+        Forget { .. } if target.learned => store.learning.delete(target.word).ok()?,
+        Pin { .. } | Unpin { .. } => {
+            let state = store.pinned();
+            let mut entries = Arc::unwrap_or_clone(state.entries);
+            let index = entries
+                .iter()
+                .position(|e| e.code == target.code && e.word == target.word);
+            match (key.kind, index, target.pinned) {
+                (Pin { .. }, None, false) => entries.insert(
+                    0,
+                    graver_ipc::PinnedEntry {
+                        code: target.code.into(),
+                        word: target.word.into(),
+                    },
+                ),
+                (Unpin { .. }, Some(index), true) => {
+                    entries.remove(index);
+                }
+                _ => return None,
+            }
+            store.save_pinned(state.revision, entries).ok()?;
+        }
+        _ => return None,
+    }
+    engine.refresh_ranking(store.pinned().book, store.learning.snapshot())
+}
+
 fn preset(id: SchemeId) -> Option<Arc<ShuangpinScheme>> {
     (id != SchemeId::Custom).then(|| {
         ShuangpinScheme::preset(id.name()).expect("all preset IDs are compiled into the engine")
@@ -415,7 +473,11 @@ fn to_key(key: KeyMessage) -> KeyEvent {
         KeyKindMessage::Delete => KeyKind::Delete,
         KeyKindMessage::Digit { n } => KeyKind::Digit(n),
         KeyKindMessage::Choose { n } => KeyKind::Choose(n),
-        KeyKindMessage::Other | KeyKindMessage::UndoLearning => KeyKind::Other,
+        KeyKindMessage::Other
+        | KeyKindMessage::UndoLearning
+        | KeyKindMessage::Pin { .. }
+        | KeyKindMessage::Unpin { .. }
+        | KeyKindMessage::Forget { .. } => KeyKind::Other,
     };
     KeyEvent {
         kind,
@@ -471,9 +533,18 @@ fn update_response(id: u64, update: Update, settings: Settings, engine: &Engine)
         candidates: update
             .candidates
             .into_iter()
-            .map(|candidate| CandidateMessage {
-                text: candidate.text,
-                comment: candidate.comment,
+            .enumerate()
+            .map(|(index, candidate)| {
+                let target = engine.menu_target(index as u8 + 1);
+                CandidateMessage {
+                    text: candidate.text,
+                    comment: candidate.comment,
+                    can_pin: target.is_some_and(|t| {
+                        !t.pinned && t.code.len() <= 64 && t.word.encode_utf16().count() <= 32
+                    }),
+                    pinned: target.is_some_and(|t| t.pinned),
+                    learned: target.is_some_and(|t| t.learned),
+                }
             })
             .collect(),
         commit: update.commit,

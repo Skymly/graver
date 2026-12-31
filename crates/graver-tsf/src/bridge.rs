@@ -67,6 +67,9 @@ impl Connection {
         if key.ctrl || key.alt {
             return KeyDecision::ReturnToHost;
         }
+        if key.kind.menu_action() && (key.shift || !self.update.permits(key.kind)) {
+            return KeyDecision::ReturnToHost;
+        }
         let Some(session) = self.session.as_mut() else {
             return KeyDecision::ReturnToHost;
         };
@@ -75,6 +78,23 @@ impl Connection {
             return KeyDecision::ReturnToHost;
         }
         match session.key(key) {
+            Ok(update) if key.kind.menu_action() => {
+                // Context operations are deliberately incapable of editing the
+                // host even if the peer replies with an unexpected commit.
+                if update.consumed
+                    && update.commit.is_none()
+                    && update.preedit == self.update.preedit
+                    && update.cursor == self.update.cursor
+                {
+                    self.update = update;
+                } else {
+                    self.end_session();
+                }
+                KeyDecision::ReturnToHost
+            }
+            Err(crate::ClientError::Rejected(_)) if key.kind.menu_action() => {
+                KeyDecision::ReturnToHost
+            }
             Ok(update)
                 if !update.consumed
                     && !update.preedit.is_empty()

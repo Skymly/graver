@@ -465,6 +465,48 @@ impl Pinyin {
         self.confirm(item.used, item.candidate.text.clone())
     }
 
+    pub(super) fn menu_target(&self, row: u8) -> Option<crate::MenuTarget<'_>> {
+        let index = usize::from(row.checked_sub(1)?);
+        if index >= self.size || !self.segments.is_empty() || self.singles {
+            return None;
+        }
+        let item = self
+            .choices
+            .get(self.active / self.size * self.size + index)?;
+        if !item.exact || item.used != self.code.len() {
+            return None;
+        }
+        let word = &item.candidate.text;
+        Some(crate::MenuTarget {
+            code: &self.code,
+            word,
+            pinned: self
+                .pins
+                .get(&self.code)
+                .is_some_and(|words| words.contains(word)),
+            learned: self
+                .counts
+                .as_ref()
+                .is_some_and(|counts| counts.contains_key(word)),
+        })
+    }
+
+    pub(super) fn refresh_ranking(
+        &mut self,
+        pins: Arc<crate::PinnedWords>,
+        counts: Arc<Frequencies>,
+    ) -> Option<Update> {
+        if self.is_idle() || self.singles || self.v_mode() {
+            return None;
+        }
+        let active = self.active;
+        self.pins = pins;
+        self.counts = self.counts.is_some().then_some(counts);
+        self.refresh();
+        self.active = active.min(self.choices.len().saturating_sub(1));
+        Some(self.update(true, None, 0))
+    }
+
     fn confirm(&mut self, used: usize, text: String) -> Option<String> {
         let code = self.code.drain(..used).collect();
         self.segments.push((code, text));
@@ -687,6 +729,10 @@ impl Pinyin {
         if self.is_idle() {
             self.counts = None;
         }
+        self.update(consumed, commit, commit_cursor_back)
+    }
+
+    fn update(&self, consumed: bool, commit: Option<String>, commit_cursor_back: usize) -> Update {
         let page = self.active / self.size;
         let mut prefix = self.confirmed();
         if self.traditional && !prefix.is_empty() {

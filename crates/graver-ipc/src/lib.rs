@@ -436,6 +436,18 @@ pub enum KeyKindMessage {
         #[serde(default)]
         n: u8,
     },
+    Pin {
+        #[serde(default)]
+        n: u8,
+    },
+    Unpin {
+        #[serde(default)]
+        n: u8,
+    },
+    Forget {
+        #[serde(default)]
+        n: u8,
+    },
     Escape,
     Space,
     Enter,
@@ -460,6 +472,12 @@ pub struct CandidateMessage {
     pub text: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub comment: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub can_pin: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub learned: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -678,6 +696,25 @@ mod tests {
         let response = Response::Pong { v: 1, id: 1 };
         let json = serde_json::to_string(&response).unwrap();
         assert!(json.contains("\"op\":\"pong\""));
+    }
+
+    #[test]
+    fn old_candidates_expose_no_actions_and_missing_indices_use_no_row() {
+        let old: CandidateMessage = serde_json::from_str(r#"{"text":"时"}"#).unwrap();
+        assert!(!old.can_pin && !old.pinned && !old.learned);
+        assert_eq!(serde_json::to_string(&old).unwrap(), r#"{"text":"时"}"#);
+        let request =
+            decode_request(br#"{"op":"key","v":1,"id":4,"key":{"kind":"forget"}}"#).unwrap();
+        assert!(matches!(
+            request,
+            Request::Key {
+                key: KeyMessage {
+                    kind: KeyKindMessage::Forget { n: 0 },
+                    ..
+                },
+                ..
+            }
+        ));
     }
 
     #[test]

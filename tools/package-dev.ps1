@@ -25,6 +25,7 @@ try {
     Copy-Item -LiteralPath .\target\release\graver_tsf.dll -Destination "$stage\tsf\x64"
     Copy-Item -LiteralPath .\target\i686-pc-windows-msvc\release\graver_tsf.dll -Destination "$stage\tsf\x86"
     Copy-Item -LiteralPath .\tools\dev-ime.ps1 -Destination "$stage\tools"
+    Copy-Item -LiteralPath .\crates\graver-engine\data\NOTICE.txt -Destination "$stage\NOTICE.txt"
     Copy-Item -LiteralPath .\crates\graver-engine\data\NOTICE.txt -Destination "$stage\DICTIONARY-NOTICE.txt"
     Copy-Item -LiteralPath .\tools\package-readme.md -Destination "$stage\README.md"
     foreach ($file in 'app\Graver.UI.exe','app\coreclr.dll','app\graver-service.exe','tsf\x64\graver_tsf.dll','tsf\x86\graver_tsf.dll') {
