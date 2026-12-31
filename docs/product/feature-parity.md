@@ -104,7 +104,7 @@ CHR14|数字|未知|G|直通|空闲直通|实机|P0|T|0123456789 原样|rich_edi
 ADV01|笔画|U 五笔画|H5|无|字母数字|全|P2|E|uh 与 u1 一致|—|Researched
 ADV02|拆字|部件读音|H5|无|U 拆合|全|P2|E|日月出明|—|Researched
 ADV03|数字转换|v+数字|H5|中文及大写数字，万亿分节|中文数字|无|P2|E|含连续零|v_mode/tests.rs 连续零与十位规则、settings-test.fsx 回放 v10050|Verified
-ADV04|金额|小数金额|H5|人民币大写和省略前缀两种输出|人民币大写|无|P2|E|分位精确|money_is_exact_to_fen_including_missing_zero_fractions、settings-test.fsx 的 v123.45|Verified
+ADV04|金额|小数金额|H5|人民币大写和省略前缀两种输出|人民币大写|无|P2|E|分位精确|[exact_yuan_jiao_and_fen_never_round_or_truncate_input](../../crates/graver-engine/src/v_mode/tests.rs#L34)、settings-test.fsx 的 v123.45|Verified
 ADV05|计算器|a/b/c|H5|有界分数运算、括号与优先级|安全算式|无|P2|E|优先级、除零|v_mode/tests.rs 括号、溢出和除零，settings-test.fsx 的 v(12+3)*4/2|Verified
 ADV06|日期时间|V 日期|H5|公历日期和时分秒校验、两种读法|合法日期时间|无|P2|E|闰年拒错|v_mode/tests.rs、settings-test.fsx 平闰年、非法月份、时分秒|Verified
 ADV07|符号|v1–9|H5|九组符号，翻页后数字可选|分组表|物理按键与鼠标选符号|P2|E T|九组可选|offline_tools.rs、pinyin_pipe.rs 九组首页及次页、settings-test.fsx、隐藏窗口命中|Partial
