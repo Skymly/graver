@@ -412,6 +412,10 @@ mod tests {
             let start = client.start_pinyin().unwrap();
             assert_eq!(start.chinese_punctuation, settings.chinese_punctuation);
             assert_eq!(start.full_width, settings.full_width);
+            assert_eq!(
+                start.shuangpin,
+                settings.input_mode == graver_ipc::InputMode::Shuangpin
+            );
             assert_eq!(start.auto_pair_punctuation, settings.auto_pair_punctuation);
             assert_eq!(start.page_pgup_pgdn, settings.page_pgup_pgdn);
             assert_eq!(start.page_tab, settings.page_tab);
@@ -441,6 +445,92 @@ mod tests {
                 alt: false,
             })
             .unwrap()
+    }
+
+    #[test]
+    fn all_schemes_roundtrip_double_key_compositions_and_segment_undo() {
+        use graver_ipc::{InputMode, SchemeId};
+        use graver_tsf::KeyKind::*;
+        for (scheme, name, code) in [
+            (SchemeId::Xiaohe, "xiaohe", "nihc"),
+            (SchemeId::Xiaohe, "xiaohe", "nihk"),
+            (SchemeId::Ziranma, "ziranma", "nihk"),
+            (SchemeId::Ms2003, "ms2003", "nihk"),
+            (SchemeId::Sougou, "sougou", "nihk"),
+            (SchemeId::Abc, "abc", "nihk"),
+            (SchemeId::Custom, "custom", "nihc"),
+        ] {
+            let settings = graver_ipc::Settings {
+                input_mode: InputMode::Shuangpin,
+                shuangpin_scheme: scheme,
+                ..Default::default()
+            };
+            with_pinyin(settings, |client| {
+                for (index, ch) in code.char_indices() {
+                    let page = press(client, Char(ch));
+                    assert!(page.shuangpin);
+                    assert_eq!(page.shuangpin_scheme, name);
+                    assert_eq!(page.preedit, &code[..=index]);
+                    if index == code.len() - 1 {
+                        assert_eq!(page.candidates[0], "你好", "{name} {code}");
+                    }
+                }
+                press(client, Digit(0));
+                assert_eq!(press(client, Digit(1)).preedit, format!("你{}", &code[2..]));
+                assert_eq!(press(client, Backspace).preedit, code);
+                assert_eq!(press(client, Space).commit.as_deref(), Some("你好"));
+                if scheme == SchemeId::Xiaohe {
+                    for ch in "vsgb".chars() {
+                        press(client, Char(ch));
+                    }
+                    assert_eq!(press(client, Space).commit.as_deref(), Some("中国"));
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn shuangpin_templates_and_validate_only_do_not_change_the_custom_snapshot() {
+        let name = unique_pipe_name("schemes");
+        let server = serve_clients(&name, 1, 1);
+        let mut pipe = wait_client(&name);
+        let mut exchange = |request| {
+            pipe.write_all(&encode_request(&request).unwrap(), SHORT.io)
+                .unwrap();
+            read_response(&mut pipe).unwrap()
+        };
+        let read = |scheme| Request::GetShuangpin {
+            v: 1,
+            id: 1,
+            scheme,
+        };
+        let initial = exchange(read(graver_ipc::SchemeId::Custom));
+        let Response::Shuangpin {
+            source,
+            revision,
+            recovered,
+            ..
+        } = exchange(read(graver_ipc::SchemeId::Ms2003))
+        else {
+            panic!("expected template")
+        };
+        assert_eq!((revision, recovered), (0, false));
+        let validate = |source| Request::SaveShuangpin {
+            v: 1,
+            id: 2,
+            source,
+            revision,
+            validate_only: true,
+        };
+        assert!(
+            matches!(exchange(validate(source.clone())),Response::Shuangpin{source:result,revision:0,..} if result == source)
+        );
+        assert!(
+            matches!(exchange(validate("initial n !".into())),Response::Error{message,..} if message.starts_with("shuangpin:invalid:"))
+        );
+        assert_eq!(exchange(read(graver_ipc::SchemeId::Custom)), initial);
+        drop(pipe);
+        server.join().unwrap();
     }
 
     #[test]

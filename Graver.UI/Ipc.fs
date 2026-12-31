@@ -9,6 +9,7 @@ module Ipc =
     open System.Security.Principal
     open System.Text
     open System.Text.Json
+    open System.Text.RegularExpressions
     open System.Threading
 
     // The service assigns the pipe to the user SID. On Windows the .NET
@@ -49,6 +50,13 @@ module Ipc =
         use identity = WindowsIdentity.GetCurrent()
         $"Graver.{identity.User.Value}"
 
+    let inputModes = [| "full_pinyin", "全拼"; "shuangpin", "双拼" |]
+    let shuangpinPresets =
+        [| "xiaohe", "小鹤双拼"; "ms2003", "微软双拼 2003"; "ziranma", "自然码"
+           "sougou", "搜狗双拼"; "abc", "智能 ABC" |]
+    let shuangpinSchemes = Array.append shuangpinPresets [| "custom", "自定义" |]
+    let private schemeLimit = 16 * 1024
+
     type FuzzyPairs =
         { z_zh: bool; c_ch: bool; s_sh: bool
           l_n: bool; f_h: bool; r_l: bool
@@ -72,7 +80,9 @@ module Ipc =
           page_tab: bool
           bracket_select: bool
           second_third_semicolon_quote: bool
-          fuzzy: FuzzyPairs }
+          fuzzy: FuzzyPairs
+          input_mode: string
+          shuangpin_scheme: string }
 
     let defaults =
         { page_size = 5; vertical = false; correct_gn = false; fuzzy_retroflex = false
@@ -81,14 +91,27 @@ module Ipc =
           page_pgup_pgdn = true; page_minus_equal = true; page_comma_period = false
           page_brackets = false; page_tab = false; bracket_select = true; second_third_semicolon_quote = false
           fuzzy = { z_zh = false; c_ch = false; s_sh = false; l_n = false; f_h = false; r_l = false
-                    an_ang = false; en_eng = false; in_ing = false; ian_iang = false; uan_uang = false } }
+                    an_ang = false; en_eng = false; in_ing = false; ian_iang = false; uan_uang = false }
+          input_mode = "full_pinyin"; shuangpin_scheme = "xiaohe" }
 
-    type Phrases = { Source: string; Revision: uint64; Recovered: bool }
+    type SourceDocument = { Source: string; Revision: uint64; Recovered: bool }
 
     exception ServiceRejectedException of string
 
     [<Literal>]
     let BracketConflict = "方括号不能同时用于翻页和以词定字。"
+
+    let schemeConflict = "双拼方案已被其他窗口修改。请先保留草稿，再重新读取。"
+
+    let private schemeError (reason: string) =
+        let line = Regex.Match(reason, @"\A第 ([1-9][0-9]{0,4}) 行：(格式错误|未知音素|非法键位|重复定义)\z")
+        if line.Success then $"第 {line.Groups[1].Value} 行：{line.Groups[2].Value}。"
+        else
+            match reason.Split('：') with
+            | [| "双拼方案不能超过 16 KiB" |] -> "双拼方案不能超过 16 KiB。"
+            | [| "键位冲突"; _ |] -> "键位冲突：多个音节使用了同一组按键。请检查映射。"
+            | [| ("缺少声母" | "缺少韵母" | "缺少零声母") as issue; _ |] -> $"{issue}映射，请对照预设补齐。"
+            | _ -> "双拼方案校验失败，请检查格式和键位。"
 
     let private errorText (message: string) =
         match message.Split(':') with
@@ -99,6 +122,9 @@ module Ipc =
             | true, n -> $"第 {n} 行格式错误，或同一编码的位置或内容冲突。"
             | _ -> "短语格式错误。"
         | [| "phrases"; "conflict" |] -> "短语已被其他窗口修改。请先导出草稿，再重新读取。"
+        | [| "shuangpin"; "conflict" |] -> schemeConflict
+        | [| "shuangpin"; "write" |] -> "无法写入双拼方案，请检查本地文件和权限。"
+        | [| "shuangpin"; "invalid"; reason |] -> schemeError reason
         | [| "learning"; "storage" |] -> "词频文件损坏或无法写入。请检查本地文件和权限。"
         | _ -> "服务拒绝了请求，请检查配置和写入权限。"
 
@@ -142,6 +168,13 @@ module Ipc =
                 | true, field -> field.GetBoolean()
                 | false, _ -> fallback
             let optionalBool = boolOr data
+            let choice (name: string) fallback options =
+                match data.TryGetProperty(name) with
+                | false, _ -> fallback
+                | true, field ->
+                    let id = field.GetString()
+                    if not (options |> Array.exists (fun (key, _) -> key = id)) then raise (InvalidDataException())
+                    id
             let fuzzy =
                 match data.TryGetProperty("fuzzy") with
                 | false, _ -> defaults.fuzzy
@@ -168,7 +201,9 @@ module Ipc =
                   page_tab = optionalBool "page_tab" defaults.page_tab
                   bracket_select = optionalBool "bracket_select" defaults.bracket_select
                   second_third_semicolon_quote = optionalBool "second_third_semicolon_quote" defaults.second_third_semicolon_quote
-                  fuzzy = fuzzy }
+                  fuzzy = fuzzy
+                  input_mode = choice "input_mode" defaults.input_mode inputModes
+                  shuangpin_scheme = choice "shuangpin_scheme" defaults.shuangpin_scheme shuangpinSchemes }
             if value.page_size < 3 || value.page_size > 9 then raise (InvalidDataException())
             return value, root.GetProperty("recovered").GetBoolean()
         }
@@ -186,18 +221,33 @@ module Ipc =
             if value.page_size < 3 || value.page_size > 9 then invalidArg "value" "每页候选词数应为 3 到 9。"
             this.Settings("""{"v":1,"id":1,"op":"save_settings","settings":""" + JsonSerializer.Serialize(value) + "}")
 
-        member private this.Phrases(request: string) = task {
+        member private this.Document(op, maxBytes, request) = task {
             let! root = this.Exchange request
-            if root.GetProperty("op").GetString() <> "phrases" then raise (InvalidDataException())
+            if root.GetProperty("op").GetString() <> op then raise (InvalidDataException())
             let source = root.GetProperty("source").GetString()
-            if isNull source || Encoding.UTF8.GetByteCount(source) > 131072 then raise (InvalidDataException())
+            if isNull source || Encoding.UTF8.GetByteCount(source) > maxBytes then raise (InvalidDataException())
             return { Source = source
                      Revision = root.GetProperty("revision").GetUInt64()
                      Recovered = root.GetProperty("recovered").GetBoolean() }
         }
 
-        member this.ReadPhrases() = this.Phrases("""{"v":1,"id":1,"op":"get_phrases"}""")
+        member this.ReadPhrases() = this.Document("phrases", 131072, """{"v":1,"id":1,"op":"get_phrases"}""")
         member this.SavePhrases(revision: uint64, source: string) =
             if Encoding.UTF8.GetByteCount(source) > 131072 then
                 raise (ServiceRejectedException(errorText "phrases:line:0"))
-            this.Phrases(JsonSerializer.Serialize({| op = "save_phrases"; v = 1; id = 1; revision = revision; source = source |}))
+            this.Document("phrases", 131072, JsonSerializer.Serialize({| op = "save_phrases"; v = 1; id = 1; revision = revision; source = source |}))
+
+        member this.ReadShuangpin(?scheme: string) =
+            let request =
+                match scheme with
+                | None -> """{"v":1,"id":1,"op":"get_shuangpin"}"""
+                | Some id -> JsonSerializer.Serialize({| op = "get_shuangpin"; v = 1; id = 1; scheme = id |})
+            this.Document("shuangpin", schemeLimit, request)
+
+        member this.SaveShuangpin(revision: uint64, source: string, ?validateOnly: bool) =
+            if Encoding.UTF8.GetByteCount(source) > schemeLimit then
+                raise (ServiceRejectedException(schemeError "双拼方案不能超过 16 KiB"))
+            let request =
+                {| op = "save_shuangpin"; v = 1; id = 1; revision = revision
+                   source = source; validate_only = defaultArg validateOnly false |}
+            this.Document("shuangpin", schemeLimit, JsonSerializer.Serialize(request))

@@ -23,6 +23,17 @@
       <Grid RowDefinitions="*,Auto">
         <ScrollViewer>
             <StackPanel Margin="12,14,12,12" Spacing="8" IsEnabled="{Binding Ready}">
+                <Grid ColumnDefinitions="Auto,Auto,Auto,*" ColumnSpacing="12">
+                    <TextBlock Text="输入模式" VerticalAlignment="Center"/>
+                    <ComboBox Grid.Column="1" MinWidth="84" ItemsSource="{Binding InputModes}"
+                              SelectedIndex="{Binding InputModeIndex, Mode=TwoWay}" AutomationProperties.Name="输入模式"/>
+                    <TextBlock Grid.Column="2" Text="双拼方案" VerticalAlignment="Center"/>
+                    <ComboBox Grid.Column="3" ItemsSource="{Binding Schemes}" IsEnabled="{Binding IsShuangpin}"
+                              SelectedIndex="{Binding SchemeIndex, Mode=TwoWay}" AutomationProperties.Name="双拼方案"
+                              HorizontalAlignment="Stretch"/>
+                </Grid>
+                <TextBlock Classes="muted" IsVisible="{Binding IsShuangpin}" Text="{Binding SchemeHint}"/>
+                <Separator Margin="0,6"/>
                 <TextBlock Classes="section" Text="候选窗口"/>
                 <Grid ColumnDefinitions="Auto,Auto,*" ColumnSpacing="16">
                     <TextBlock Text="每页候选词数" VerticalAlignment="Center"/>
@@ -44,6 +55,7 @@
                         <CheckBox Content="以词定字：[ 取首字，] 取末字" IsChecked="{Binding BracketSelect, Mode=TwoWay}"/>
                         <CheckBox Content="分号 (;) 选第二项，单引号 (') 选第三项" IsChecked="{Binding SecondThirdSemicolonQuote, Mode=TwoWay}"/>
                         <TextBlock Classes="muted" Text="启用二三选后，分号不再移动高亮，单引号不再分隔音节。当前页没有对应项时，选择保持不变。"/>
+                        <TextBlock Classes="muted" IsVisible="{Binding IsShuangpin}" Text="双拼中，分号能拼成音节时优先组字。"/>
                         <TextBlock Classes="muted" Text="Ctrl 或 Alt 组合键始终交给当前应用。"/>
                     </StackPanel>
                 </Expander>
@@ -87,7 +99,7 @@
                     <CheckBox Content="学习选词频率" IsChecked="{Binding Learn, Mode=TwoWay}"/>
                     <CheckBox Content="固定系统首选词" IsEnabled="{Binding Learn}" IsChecked="{Binding FixedFirst, Mode=TwoWay}"/>
                 </StackPanel>
-                <TextBlock Classes="muted" Text="仅在本机记录全拼选中的词和次数。关闭后停止学习和调序，保留已有记录。"/>
+                <TextBlock Classes="muted" Text="仅在本机记录全拼、双拼精确选中的词和次数。关闭后停止学习和调序，保留已有记录。"/>
                 <Grid ColumnDefinitions="*,Auto" IsVisible="{Binding !ConfirmingClear}">
                     <TextBlock Text="{Binding Frequency}" VerticalAlignment="Center" TextWrapping="Wrap"/>
                     <Button Grid.Column="1" Content="清除词频" Command="{Binding ClearCommand}"/>
@@ -127,6 +139,31 @@
                 <Button Grid.Column="1" x:Name="ExportPhrases" Content="导出" IsEnabled="{Binding Phrases.Ready}"/>
                 <Button Grid.Column="3" Content="重新读取" IsEnabled="{Binding Phrases.Idle}" Command="{Binding Phrases.LoadCommand}"/>
                 <Button Grid.Column="4" Content="保存短语" Classes="accent" IsEnabled="{Binding Phrases.CanSave}" Command="{Binding Phrases.SaveCommand}"/>
+            </Grid>
+        </Grid>
+    </TabItem>
+    <TabItem Header="双拼方案">
+        <Grid RowDefinitions="Auto,*,Auto,Auto" Margin="12,14,12,12" RowSpacing="10">
+            <StackPanel Spacing="6">
+                <TextBlock Classes="section" Text="自定义双拼"/>
+                <TextBlock Classes="muted" Text="在「输入与候选」选择“双拼”和“自定义”，保存设置后启用。"/>
+                <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="12" IsEnabled="{Binding Shuangpin.Ready}">
+                    <TextBlock Text="预设模板" VerticalAlignment="Center"/>
+                    <ComboBox Grid.Column="1" ItemsSource="{Binding Shuangpin.Templates}" HorizontalAlignment="Stretch"
+                              SelectedIndex="{Binding Shuangpin.TemplateIndex, Mode=TwoWay}" AutomationProperties.Name="预设模板"/>
+                    <Button Grid.Column="2" Content="复制到草稿" Command="{Binding Shuangpin.CopyCommand}"/>
+                </Grid>
+                <TextBlock Classes="muted" Text="每行一条：声母 initial zh v，韵母 final ao c，零声母 zero ai ai。用 a-z，韵母键和零声母第二键也可用分号。以 # 开头的行是注释。最多 16 KiB。"/>
+            </StackPanel>
+            <TextBox Grid.Row="1" Text="{Binding Shuangpin.Source, Mode=TwoWay}" IsEnabled="{Binding Shuangpin.Ready}"
+                     AutomationProperties.Name="自定义双拼键位" AcceptsReturn="True" TextWrapping="NoWrap"
+                     FontFamily="Cascadia Mono, Microsoft YaHei UI" VerticalContentAlignment="Top"
+                     ScrollViewer.HorizontalScrollBarVisibility="Auto" ScrollViewer.VerticalScrollBarVisibility="Auto"/>
+            <TextBlock Grid.Row="2" Text="{Binding Shuangpin.Status}" TextWrapping="Wrap" FontSize="13"/>
+            <Grid Grid.Row="3" ColumnDefinitions="*,Auto,Auto" ColumnSpacing="8">
+                <Button Content="重新读取" IsEnabled="{Binding Shuangpin.Idle}" Command="{Binding Shuangpin.LoadCommand}"/>
+                <Button Grid.Column="1" Content="校验方案" IsEnabled="{Binding Shuangpin.Ready}" Command="{Binding Shuangpin.ValidateCommand}"/>
+                <Button Grid.Column="2" Content="保存方案" Classes="accent" IsEnabled="{Binding Shuangpin.CanSave}" Command="{Binding Shuangpin.SaveCommand}"/>
             </Grid>
         </Grid>
     </TabItem>

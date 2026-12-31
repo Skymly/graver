@@ -33,3 +33,26 @@ were written for Graver, without any external lexicon or network service.
 
 The independent initial and final fuzzy-pinyin pairs are Graver's own
 phonetic rules. Candidate readings still come from the licensed base above.
+
+Shuangpin (src/shuangpin.rs)
+
+Graver's syllable inventory and first-key ordering are derived from the
+readings and aggregate frequencies in the MIT-licensed base.tsv above.
+The five layouts cover all 420 readings with a vowel. The standalone
+interjections m, n, ng, hm and hng have no common two-key convention and
+are not assigned invented keys. The shared lo / luo code retains both
+readings. The template format, validation and decoding rules are Graver's.
+
+The conventional Xiaohe, Microsoft 2003, Ziranma, Sogou and Smart ABC
+key assignments were checked against these public MIT-licensed references
+(MIT permission and warranty terms above):
+
+  MistEO/python-shuangpin, Copyright (c) 2022 MistEO
+  https://github.com/MistEO/python-shuangpin/tree/8e797561a02dabd63f9ab01200191a79cf7ff6af/pyshuangpin/scheme
+  dddddgz/doublepinyin, Copyright 2025 dddddgz
+  https://github.com/dddddgz/doublepinyin/tree/61cee5ef3e5b412eac96c9ac66df0ac037d52a93/plans
+
+Standard Xiaohe uses C for ao and O for uo (nihc, vsgo). Graver's
+additional K for ao and B for uo within words (nihk, vsgb) are local
+compatibility rules, not standard single-syllable key assignments.
+No proprietary or GPL dictionary, layout file or code is included.

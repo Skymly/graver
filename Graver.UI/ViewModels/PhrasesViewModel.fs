@@ -14,7 +14,7 @@ exception private DraftException of string
 type PhrasesViewModel(client: Ipc.Client) as this =
     inherit ViewModelBase()
 
-    let mutable loaded: Ipc.Phrases option = None
+    let mutable loaded: Ipc.SourceDocument option = None
     let mutable source = ""
     let mutable busy = false
     let mutable discard = false

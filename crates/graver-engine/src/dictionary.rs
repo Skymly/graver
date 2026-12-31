@@ -171,14 +171,16 @@ fn completions(input: &str, key: &str, start: usize) -> Vec<Word> {
     best
 }
 
-fn sentence(input: &str) -> Option<String> {
+fn sentence(input: &str, syllables: bool) -> Option<String> {
     // Viterbi over character positions. A word's unigram likelihood also
     // penalizes gratuitous splits. Explicit apostrophes force a boundary.
     let end = input.len();
     let mut paths = vec![None; end + 1];
     paths[end] = Some((0.0, "", end));
     for start in (0..end).rev() {
-        if input.as_bytes()[start] == b'\'' {
+        if input.as_bytes()[start] == b'\''
+            || (syllables && start != 0 && input.as_bytes()[start - 1] != b'\'')
+        {
             continue;
         }
         for (len, ids) in prefixes(&input[start..]) {
@@ -187,7 +189,13 @@ fn sentence(input: &str) -> Option<String> {
             let Some((tail, _, _)) = paths[next] else {
                 continue;
             };
-            if let Some(word) = words(ids).find(|w| boundaries_match(w.code, &input[start..stop])) {
+            if let Some(word) = words(ids).find(|w| {
+                if syllables {
+                    w.code == &input[start..stop]
+                } else {
+                    boundaries_match(w.code, &input[start..stop])
+                }
+            }) {
                 let score = tail + word.frequency.ln() - 18.0;
                 if paths[start].is_none_or(|(best, _, _)| best < score) {
                     paths[start] = Some((score, word.text, next));
@@ -235,11 +243,51 @@ pub(super) fn single_characters(input: &str) -> Vec<Choice> {
 }
 
 pub(super) fn choices(input: &str, correct_gn: bool, fuzzy: FuzzyPairs) -> Vec<Choice> {
+    collect(input, correct_gn, fuzzy, false)
+}
+
+pub(super) fn syllable_choices(input: &str, fuzzy: FuzzyPairs) -> Vec<Choice> {
+    collect(input, false, fuzzy, true)
+}
+
+// A single double-pinyin key can represent several possible syllables.
+// Rank their completions together rather than favoring the first key.
+pub(super) fn syllable_prefix(input: &str, endings: &[&str], used: usize) -> Vec<Choice> {
+    let mut best = Vec::new();
+    for ending in endings {
+        let code = if input.is_empty() {
+            ending.to_string()
+        } else {
+            format!("{input}'{ending}")
+        };
+        best.extend(
+            lookup(&code.replace('\'', ""))
+                .filter(|w| w.code == code)
+                .take(9),
+        );
+    }
+    best.sort_by(|a, b| b.frequency.total_cmp(&a.frequency));
+    let mut seen = HashSet::new();
+    best.into_iter()
+        .filter(|w| seen.insert(w.text))
+        .take(12)
+        .map(|w| Choice {
+            candidate: Candidate {
+                text: w.text.into(),
+                comment: w.code.into(),
+            },
+            used,
+            exact: false,
+        })
+        .collect()
+}
+
+fn collect(input: &str, correct_gn: bool, fuzzy: FuzzyPairs, syllables: bool) -> Vec<Choice> {
     let mut choices = Vec::new();
     if input.is_empty() {
         return choices;
     }
-    let composed = sentence(input);
+    let composed = sentence(input, syllables);
     let mut seen = HashSet::<&str>::new();
     let mut add = |text, code: &str, used, exact| {
         if choices.len() < LIMIT && seen.insert(text) {
@@ -255,7 +303,14 @@ pub(super) fn choices(input: &str, correct_gn: bool, fuzzy: FuzzyPairs) -> Vec<C
     };
     let key = input.replace('\'', "");
     let (ids, next) = search(&key);
-    let exact = words(ids).filter(|w| boundaries_match(w.code, input));
+    let matches = |code: &str, input: &str| {
+        if syllables {
+            code == input
+        } else {
+            boundaries_match(code, input)
+        }
+    };
+    let exact = words(ids).filter(|w| matches(w.code, input));
     let mut exact = exact.take(LIMIT).peekable();
     let has_exact = exact.peek().is_some();
     for word in exact {
@@ -278,42 +333,42 @@ pub(super) fn choices(input: &str, correct_gn: bool, fuzzy: FuzzyPairs) -> Vec<C
     if let Some(text) = composed.as_deref() {
         add(text, "", input.len(), false);
     }
-    for word in lookup(&format!("+{key}")).take(ABBREVIATION_LIMIT) {
-        // A typed separator can still precede the next initial ("xi'a").
-        // It must denote an actual boundary in the expanded reading.
-        if !input.contains('\'')
-            || (boundaries_match(word.code, input)
-                && word
-                    .code
-                    .bytes()
-                    .filter(|&ch| ch != b'\'')
-                    .take(key.len())
-                    .eq(key.bytes()))
-        {
-            add(word.text, word.code, input.len(), false);
+    if !syllables {
+        for word in lookup(&format!("+{key}")).take(ABBREVIATION_LIMIT) {
+            // A typed separator can still precede the next initial ("xi'a").
+            // It must denote an actual boundary in the expanded reading.
+            if !input.contains('\'')
+                || (boundaries_match(word.code, input)
+                    && word
+                        .code
+                        .bytes()
+                        .filter(|&ch| ch != b'\'')
+                        .take(key.len())
+                        .eq(key.bytes()))
+            {
+                add(word.text, word.code, input.len(), false);
+            }
         }
-    }
-    if !input.contains('\'') {
-        for word in lookup(&format!("~{key}")).take(30) {
-            add(word.text, word.code, input.len(), false);
+        if !input.contains('\'') {
+            for word in lookup(&format!("~{key}")).take(30) {
+                add(word.text, word.code, input.len(), false);
+            }
         }
-    }
-    if !has_exact && input.len() >= 4 && !input.ends_with('\'') {
-        for word in completions(input, &key, next) {
-            add(word.text, word.code, input.len(), false);
+        if !has_exact && input.len() >= 4 && !input.ends_with('\'') {
+            for word in completions(input, &key, next) {
+                add(word.text, word.code, input.len(), false);
+            }
         }
     }
     // The user can confirm just a leading word and continue converting.
     let parts: Vec<_> = prefixes(input)
         .take_while(|(end, _)| *end < input.len())
+        .filter(|(end, _)| !syllables || input.as_bytes()[*end] == b'\'')
         .collect();
     for (end, ids) in parts.into_iter().rev() {
         let prefix = &input[..end];
         let used = end + usize::from(input.as_bytes()[end] == b'\'');
-        for word in words(ids)
-            .filter(|w| boundaries_match(w.code, prefix))
-            .take(12)
-        {
+        for word in words(ids).filter(|w| matches(w.code, prefix)).take(12) {
             add(word.text, word.code, used, false);
         }
     }

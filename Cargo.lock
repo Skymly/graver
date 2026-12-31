@@ -22,6 +22,7 @@ dependencies = [
  "graver-engine",
  "graver-ipc",
  "graver-tsf",
+ "serde",
  "serde_json",
  "thiserror",
  "windows",

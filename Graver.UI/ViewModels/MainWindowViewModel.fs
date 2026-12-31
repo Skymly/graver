@@ -10,6 +10,9 @@ type MainWindowViewModel(client: Ipc.Client, startService: unit -> Task<unit>) a
     inherit ViewModelBase()
 
     let phrases = PhrasesViewModel(client)
+    let shuangpin = ShuangpinViewModel(client)
+    let modes = Array.map snd Ipc.inputModes
+    let schemes = Array.map snd Ipc.shuangpinSchemes
     let mutable settings = Ipc.defaults
     let mutable saved = None
     let mutable connected = false
@@ -50,6 +53,7 @@ type MainWindowViewModel(client: Ipc.Client, startService: unit -> Task<unit>) a
     member _.LoginLabel = if startup then "关闭登录启动" else "启用登录启动"
     member this.CanStart = this.Idle && not connected
     member _.Phrases = phrases
+    member _.Shuangpin = shuangpin
     member _.Ready = not busy && connected && Option.isSome saved
     member _.Idle = not busy
     member this.CanSave = this.Ready && not this.HasBracketConflict && (needsRepair || saved <> Some settings)
@@ -61,6 +65,25 @@ type MainWindowViewModel(client: Ipc.Client, startService: unit -> Task<unit>) a
     member _.CancelClearCommand = cancel :> ICommand
     member _.ConfirmingClear = confirmingClear
     member _.Frequency = frequency
+    member _.InputModes = modes
+    member _.Schemes = schemes
+    member _.IsShuangpin = settings.input_mode = "shuangpin"
+    member this.InputModeIndex
+        with get() = Ipc.inputModes |> Array.findIndex (fun (id, _) -> id = settings.input_mode)
+        and set index =
+            if index >= 0 && index < modes.Length then
+                this.Change({settings with input_mode = fst Ipc.inputModes[index]}, "InputModeIndex")
+    member this.SchemeIndex
+        with get() = Ipc.shuangpinSchemes |> Array.findIndex (fun (id, _) -> id = settings.shuangpin_scheme)
+        and set index =
+            if index >= 0 && index < schemes.Length then
+                this.Change({settings with shuangpin_scheme = fst Ipc.shuangpinSchemes[index]}, "SchemeIndex")
+    member _.SchemeHint =
+        match settings.shuangpin_scheme with
+        | "xiaohe" -> "小鹤双拼：nihc 输入“你好”，vsgo 输入“中国”。这两个词也可用 nihk、vsgb。"
+        | "custom" -> "在「双拼方案」中编辑并保存自定义方案。首次使用时采用小鹤键位。"
+        | "ms2003" | "sougou" -> "分号可以用作韵母键。能拼成音节时，优先组字，不触发二三选。"
+        | _ -> "双拼用两个按键输入一个音节，零声母按所选方案输入。"
     member this.SizeIndex
         with get() = settings.page_size - 3
         and set index =
@@ -159,6 +182,8 @@ type MainWindowViewModel(client: Ipc.Client, startService: unit -> Task<unit>) a
             status <- if this.CanSave then "有未保存的更改" else "与已保存设置一致"
             this.OnPropertyChanged(name)
             if name = "FullWidth" || name = "ChinesePunctuation" then this.OnPropertyChanged("CanPair")
+            if name = "InputModeIndex" then this.OnPropertyChanged("IsShuangpin")
+            if name = "SchemeIndex" then this.OnPropertyChanged("SchemeHint")
             this.OnPropertyChanged("Status")
             this.OnPropertyChanged("CanSave")
             this.OnPropertyChanged("CanStart")
@@ -216,6 +241,7 @@ type MainWindowViewModel(client: Ipc.Client, startService: unit -> Task<unit>) a
             elif keep && settings <> value then "已重新连接，保留了未保存的更改。请核对后保存。"
             else message
         for name in ["SizeIndex"; "Vertical"; "CorrectGn"; "Learn"; "FixedFirst"
+                     "InputModeIndex"; "IsShuangpin"; "SchemeIndex"; "SchemeHint"
                      "PagePgUpPgDn"; "PageMinusEqual"; "PageCommaPeriod"; "PageBrackets"; "PageTab"
                      "BracketSelect"; "SecondThirdSemicolonQuote"
                      "FuzzyZZh"; "FuzzyCCh"; "FuzzySSh"; "FuzzyLN"; "FuzzyFH"; "FuzzyRL"

@@ -94,6 +94,14 @@ let checkReplies () =
     let mixed = { expected with page_tab = true; fuzzy = { expected.fuzzy with l_n = true } }
     check (run (probe.Read()) = (mixed, false)) "partial fuzzy settings lost legacy or independent flags"
     run partial
+    for value in [{ expected with input_mode = "unknown" }; { expected with shuangpin_scheme = "unknown" }] do
+        let json = JsonSerializer.Serialize({| v = 1; id = 1; op = "settings"; settings = value; recovered = false |})
+        let invalid = replyOnce name 0 json
+        try
+            run (probe.Read()) |> ignore
+            failwith "accepted unknown input mode or scheme"
+        with :? InvalidDataException -> ()
+        run invalid
     let bad = MainWindowViewModel(probe, fun () -> Task.FromResult(()))
     let respond json command =
         let server = replyOnce name 0 json
@@ -109,6 +117,14 @@ let checkReplies () =
     check (bad.Phrases.Status.StartsWith("第 7 行")) "lost localized service rejection"
     respond """{"v":1,"id":1,"op":"error","message":"方括号不能同时用于翻页和以词定字。:untrusted"}""" bad.LoadCommand
     check (bad.Status = "服务拒绝了请求，请检查配置和写入权限。") "displayed an unknown service error"
+    respond """{"v":1,"id":1,"op":"shuangpin","source":42,"revision":0,"recovered":false}""" bad.Shuangpin.LoadCommand
+    check (not bad.Shuangpin.Ready && bad.Shuangpin.Status = "操作未完成，请检查本地服务版本和配置权限。") "raw scheme JSON error"
+    respond """{"v":1,"id":1,"op":"error","message":"shuangpin:invalid:第 7 行：非法键位"}""" bad.Shuangpin.LoadCommand
+    check (bad.Shuangpin.Status.Contains("第 7 行：非法键位")) "lost scheme line number"
+    respond """{"v":1,"id":1,"op":"error","message":"shuangpin:invalid:第 7 行：非法键位\nuntrusted"}""" bad.Shuangpin.LoadCommand
+    check (not (bad.Shuangpin.Status.Contains("untrusted"))) "echoed untrusted scheme diagnostics"
+    respond """{"v":1,"id":1,"op":"error","message":"shuangpin:write"}""" bad.Shuangpin.LoadCommand
+    check (bad.Shuangpin.Status.Contains("无法写入")) "lost scheme storage rejection"
     printfn "Regression GRV-016: localized rejection passed"
 
 let digit (n: int) = JsonSerializer.Serialize({| kind = "digit"; n = n |})
@@ -357,6 +373,122 @@ let checkRestoredGroups replay press =
     verifyGroups replay false
     printfn "Paging, shortcut safety, bracket conflict and 11 fuzzy groups passed"
 
+let schemePath = Path.Combine(folder.FullName, "Graver", "shuangpin-v1.json")
+let customMode = { Ipc.defaults with input_mode = "shuangpin"; shuangpin_scheme = "custom" }
+
+let swapInitials (source: string) =
+    source.Replace("initial n n", "initial n m").Replace("initial m m", "initial m n")
+
+let checkShuangpin replay press =
+    let editor = vm.Shuangpin
+    execute editor.LoadCommand
+    let initial = run (client.ReadShuangpin())
+    check (editor.Ready && not editor.Dirty && initial.Revision = 0UL && not initial.Recovered && editor.Source = initial.Source) "first scheme load"
+    let other = ShuangpinViewModel(Ipc.Client(pipeName))
+    execute other.LoadCommand
+    vm.InputModeIndex <- 1
+    let presets =
+        [| "xiaohe", ["nihc", "你好"; "vsgo", "中国"; "nihk", "你好"; "vsgb", "中国"]
+           "ms2003", [("bzj;", "北京")]
+           "ziranma", [("bzjy", "北京")]
+           "sougou", [("bzj;", "北京")]
+           "abc", ["asgo", "中国"; "bqjy", "北京"] |]
+    for index, (scheme, cases) in Array.indexed presets do
+        let secondThird = scheme = "ms2003" || scheme = "sougou"
+        vm.SchemeIndex <- index
+        vm.SecondThirdSemicolonQuote <- secondThird
+        saveSettings { customMode with shuangpin_scheme = scheme; second_third_semicolon_quote = secondThird }
+        let template = run (client.ReadShuangpin(scheme))
+        check (template.Revision = 0UL && template.Source.Contains("initial ") && template.Source.Contains("final ") &&
+               template.Source.Contains("zero ")) $"missing template: {scheme}"
+        let validated = run (client.SaveShuangpin(0UL, template.Source, validateOnly = true))
+        check (validated.Source = template.Source && validated.Revision = 0UL) $"template validation: {scheme}"
+        for code, word in cases do
+            let update: JsonElement = replay code
+            check (update.GetProperty("input_mode").GetString() = "shuangpin" && update.GetProperty("shuangpin_scheme").GetString() = scheme)
+                  $"wrong input mode in update: {scheme} {code}"
+            press (key "space") |> committed word 0
+        if scheme = "xiaohe" then
+            check (template = initial) "new custom scheme did not start from Xiaohe"
+        if scheme = "ms2003" then
+            editor.TemplateIndex <- index
+            execute editor.CopyCommand
+            check (editor.Dirty && editor.Source = template.Source) "copy preset into custom draft"
+    editor.TemplateIndex <- 0
+    execute editor.CopyCommand
+    check (editor.Dirty && editor.Source <> initial.Source) "copy discarded a draft without confirmation"
+    execute editor.CopyCommand
+    check (editor.Source = initial.Source && not editor.Dirty) "confirmed preset copy failed"
+    for replacement, reason in ["initial n m", "键位冲突"; "initial n !", "非法键位"; "", "缺少声母"] do
+        let broken = initial.Source.Replace("initial n n", replacement)
+        editor.Source <- broken
+        for command in [editor.ValidateCommand; editor.SaveCommand] do
+            execute command
+            check (editor.Status.Contains(reason) && editor.Source = broken && editor.CanSave) $"bad scheme accepted or draft lost: {reason}"
+    editor.Source <- "# " + String.replicate 5500 "字" + "\n" + initial.Source
+    execute editor.ValidateCommand
+    check (editor.Status.Contains("16 KiB") && editor.Dirty) "scheme size limit did not count UTF-8 bytes"
+    let swapped = swapInitials initial.Source
+    editor.Source <- swapped
+    execute editor.ValidateCommand
+    check (editor.Status.Contains("校验通过") && editor.Dirty && editor.CanSave) "validation discarded or saved a draft"
+    check (not (File.Exists schemePath) && run (client.ReadShuangpin()) = initial) "validation or rejection wrote a scheme"
+    execute editor.SaveCommand
+    let saved = run (client.ReadShuangpin())
+    check (not editor.CanSave && saved.Revision > 0UL && saved.Source = swapped && not saved.Recovered) "custom scheme not saved"
+    check ((run (client.ReadShuangpin("xiaohe"))).Revision = saved.Revision) "preset did not carry current custom revision"
+    other.Source <- "# stale draft\n" + initial.Source
+    execute other.ValidateCommand
+    check (other.Status.Contains("其他窗口") && other.Dirty) "validation missed a newer revision"
+    execute other.SaveCommand
+    check (other.Status = Ipc.schemeConflict && other.Dirty) "stale scheme save was not rejected"
+    execute other.CopyCommand
+    execute other.CopyCommand
+    check (other.Status.Contains("其他窗口") && other.Source.StartsWith("# stale draft")) "template copy adopted another window's revision"
+    execute other.LoadCommand
+    check other.Dirty "reload discarded a draft without confirmation"
+    execute other.LoadCommand
+    check (not other.Dirty && other.Source = swapped && run (client.ReadShuangpin()) = saved) "stale writer changed saved scheme"
+    vm.SchemeIndex <- 5
+    saveSettings customMode
+    replay "mihc" |> ignore
+    press (key "space") |> committed "你好" 0
+    vm.InputModeIndex <- 0
+    vm.SchemeIndex <- 0
+
+let checkShuangpinRestart replay press =
+    execute vm.LoadCommand
+    check (vm.IsShuangpin && vm.SchemeIndex = 5 && run (client.Read()) = (customMode, false)) "custom input mode lost on restart"
+    let current = run (client.ReadShuangpin())
+    let template = run (client.ReadShuangpin("xiaohe"))
+    check (not current.Recovered && current.Revision > 0UL && current.Source = swapInitials template.Source) "custom source lost on restart"
+    replay "mihc" |> ignore
+    press (key "space") |> committed "你好" 0
+    let next = run (client.SaveShuangpin(current.Revision, template.Source))
+    check (next.Revision <> current.Revision && File.Exists(Path.ChangeExtension(schemePath, ".bak"))) "missing prior version"
+    replay "nihc" |> ignore
+    press (key "space") |> committed "你好" 0
+
+let checkShuangpinRecovery replay press =
+    let editor = vm.Shuangpin
+    execute editor.LoadCommand
+    let recovered = run (client.ReadShuangpin())
+    check (recovered.Recovered && recovered.Source = swapInitials (run (client.ReadShuangpin("xiaohe"))).Source &&
+           editor.Source = recovered.Source && editor.CanSave && not editor.Dirty && editor.Status.Contains("回退")) "scheme backup not recovered"
+    replay "mihc" |> ignore
+    press (key "space") |> committed "你好" 0
+    execute editor.SaveCommand
+    let repaired = run (client.ReadShuangpin())
+    check (not repaired.Recovered && repaired.Source = recovered.Source && not editor.CanSave) "scheme repair not acknowledged"
+    vm.InputModeIndex <- 0
+    saveSettings { customMode with input_mode = "full_pinyin" }
+    replay "nihao" |> ignore
+    press (key "space") |> committed "你好" 0
+    execute vm.ResetCommand
+    check (not vm.IsShuangpin && vm.SchemeIndex = 0 && run (client.Read()) = (Ipc.defaults, false) &&
+           run (client.ReadShuangpin()) = repaired) "reset changed the custom scheme or lost full pinyin defaults"
+    printfn "Shuangpin presets, validation, stale writers, custom input and recovery passed"
+
 try
     checkPipeOwner()
     checkStartup()
@@ -452,6 +584,11 @@ try
         checkRestoredGroups replay press
         verify replay Ipc.defaults
         check ((run (client.ReadPhrases())).Source = "") "deleted phrase reappeared"
+        checkShuangpin replay press)
+    withService checkShuangpinRestart
+    File.WriteAllText(schemePath, "{")
+    withService (fun replay press ->
+        checkShuangpinRecovery replay press
         run (client.Save learning) |> ignore
         for code, expected in ["https://example.org/a?b=1", "https://example.org/a?b=1"; "a@b.cn", "a@b.cn"; "xiaoCase", "小Case"; "iPhone", "iPhone"] do
             let page = replay code
@@ -500,6 +637,7 @@ try
         run (client.Save learning) |> ignore
         check (run (client.LearningCount()) = 2) "distinct learning count")
     withService (fun replay press ->
+        check (not (run (client.ReadShuangpin())).Recovered) "repaired scheme failed on restart"
         check (winner replay = "时") "learned rank not retained"
         run (client.Save { learning with fixed_first = true }) |> ignore
         check (winner replay = "是") "fixed first was displaced"

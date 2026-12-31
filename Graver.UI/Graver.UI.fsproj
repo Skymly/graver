@@ -16,6 +16,7 @@
     <Compile Include="LocalService.fs" />
     <Compile Include="ViewModels\ViewModelBase.fs" />
     <Compile Include="ViewModels\PhrasesViewModel.fs" />
+    <Compile Include="ViewModels\ShuangpinViewModel.fs" />
     <Compile Include="ViewModels\MainWindowViewModel.fs" />
     <Compile Include="Views\MainWindow.axaml.fs" />
     <Compile Include="ViewLocator.fs" />

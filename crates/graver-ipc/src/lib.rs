@@ -67,6 +67,22 @@ pub enum Request {
         revision: u64,
         source: String,
     },
+    GetShuangpin {
+        v: u32,
+        id: u64,
+        #[serde(default = "custom")]
+        scheme: SchemeId,
+    },
+    SaveShuangpin {
+        v: u32,
+        id: u64,
+        #[serde(default)]
+        revision: u64,
+        #[serde(default)]
+        source: String,
+        #[serde(default)]
+        validate_only: bool,
+    },
     Reset {
         v: u32,
         id: u64,
@@ -94,6 +110,8 @@ impl Request {
             | Self::ClearLearning { v, .. }
             | Self::GetPhrases { v, .. }
             | Self::SavePhrases { v, .. }
+            | Self::GetShuangpin { v, .. }
+            | Self::SaveShuangpin { v, .. }
             | Self::Reset { v, .. }
             | Self::Deactivate { v, .. }
             | Self::Key { v, .. } => *v,
@@ -111,9 +129,61 @@ impl Request {
             | Self::ClearLearning { id, .. }
             | Self::GetPhrases { id, .. }
             | Self::SavePhrases { id, .. }
+            | Self::GetShuangpin { id, .. }
+            | Self::SaveShuangpin { id, .. }
             | Self::Reset { id, .. }
             | Self::Deactivate { id, .. }
             | Self::Key { id, .. } => *id,
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InputMode {
+    #[default]
+    FullPinyin,
+    Shuangpin,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SchemeId {
+    #[default]
+    Xiaohe,
+    Ms2003,
+    Ziranma,
+    Sougou,
+    Abc,
+    Custom,
+}
+
+fn custom() -> SchemeId {
+    SchemeId::Custom
+}
+
+impl SchemeId {
+    pub fn from_name(name: &str) -> Option<Self> {
+        [
+            Self::Xiaohe,
+            Self::Ms2003,
+            Self::Ziranma,
+            Self::Sougou,
+            Self::Abc,
+            Self::Custom,
+        ]
+        .into_iter()
+        .find(|scheme| scheme.name() == name)
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Xiaohe => "xiaohe",
+            Self::Ms2003 => "ms2003",
+            Self::Ziranma => "ziranma",
+            Self::Sougou => "sougou",
+            Self::Abc => "abc",
+            Self::Custom => "custom",
         }
     }
 }
@@ -167,6 +237,10 @@ pub struct Settings {
     pub second_third_semicolon_quote: bool,
     #[serde(default)]
     pub fuzzy: FuzzyPairs,
+    #[serde(default)]
+    pub input_mode: InputMode,
+    #[serde(default)]
+    pub shuangpin_scheme: SchemeId,
 }
 
 fn enabled() -> bool {
@@ -193,6 +267,8 @@ impl Default for Settings {
             bracket_select: true,
             second_third_semicolon_quote: false,
             fuzzy: FuzzyPairs::default(),
+            input_mode: InputMode::FullPinyin,
+            shuangpin_scheme: SchemeId::Xiaohe,
         }
     }
 }
@@ -253,6 +329,16 @@ pub struct CandidateMessage {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Response {
+    Shuangpin {
+        v: u32,
+        id: u64,
+        #[serde(default)]
+        revision: u64,
+        #[serde(default)]
+        source: String,
+        #[serde(default)]
+        recovered: bool,
+    },
     Learning {
         v: u32,
         id: u64,
@@ -312,6 +398,10 @@ pub enum Response {
         bracket_select: bool,
         #[serde(default)]
         second_third_semicolon_quote: bool,
+        #[serde(default)]
+        input_mode: InputMode,
+        #[serde(default)]
+        shuangpin_scheme: SchemeId,
         commit: Option<String>,
         #[serde(default)]
         commit_cursor_back: usize,
@@ -416,6 +506,42 @@ mod tests {
         let response = Response::Pong { v: 1, id: 1 };
         let json = serde_json::to_string(&response).unwrap();
         assert!(json.contains("\"op\":\"pong\""));
+    }
+
+    #[test]
+    fn shuangpin_wire_names_and_validation_are_explicit() {
+        let request = decode_request(br#"{"op":"get_shuangpin","v":1,"id":17}"#).unwrap();
+        assert!(matches!(
+            request,
+            Request::GetShuangpin {
+                scheme: SchemeId::Custom,
+                ..
+            }
+        ));
+        let save = decode_request(br#"{"op":"save_shuangpin","v":1,"id":18,"revision":9,"source":"test","validate_only":true}"#).unwrap();
+        assert_eq!((save.version(), save.id()), (1, 18));
+        assert!(matches!(
+            save,
+            Request::SaveShuangpin {
+                validate_only: true,
+                revision: 9,
+                ..
+            }
+        ));
+        let mut value = serde_json::to_value(Settings::default()).unwrap();
+        assert_eq!(value["input_mode"], "full_pinyin");
+        assert_eq!(value["shuangpin_scheme"], "xiaohe");
+        value["input_mode"] = "shuangpin".into();
+        for id in ["xiaohe", "ms2003", "ziranma", "sougou", "abc", "custom"] {
+            value["shuangpin_scheme"] = id.into();
+            let settings: Settings = serde_json::from_value(value.clone()).unwrap();
+            assert_eq!(settings.input_mode, InputMode::Shuangpin);
+            assert_eq!(settings.shuangpin_scheme.name(), id);
+            assert_eq!(SchemeId::from_name(id), Some(settings.shuangpin_scheme));
+            assert_eq!(serde_json::to_value(settings).unwrap(), value);
+        }
+        value["shuangpin_scheme"] = "unsupported".into();
+        assert!(serde_json::from_value::<Settings>(value).is_err());
     }
 
     #[test]

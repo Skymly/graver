@@ -1,4 +1,7 @@
-use crate::dictionary::{Choice, FuzzyPairs, choices, single_characters};
+use crate::ShuangpinScheme;
+use crate::dictionary::{
+    Choice, FuzzyPairs, choices, single_characters, syllable_choices, syllable_prefix,
+};
 use crate::{
     Candidate, Frequencies, Input, KeyEvent, KeyKind, MAX_PREEDIT_UTF16, PhraseBook, Update,
     punctuation,
@@ -60,7 +63,7 @@ impl KeyBindings {
 // trigger (even in the middle) never leaves stale literal or mixed state.
 fn address(code: &str) -> bool {
     code.bytes()
-        .any(|ch| !ch.is_ascii_alphabetic() && ch != b'\'')
+        .any(|ch| !ch.is_ascii_alphabetic() && !matches!(ch, b'\'' | b';'))
 }
 
 fn address_char(code: &str, cursor: usize, kind: KeyKind) -> Option<char> {
@@ -86,6 +89,124 @@ fn address_char(code: &str, cursor: usize, kind: KeyKind) -> Option<char> {
     .then_some(ch)
 }
 
+// Boundaries are byte offsets in the expanded reading and the user's raw
+// keys. Never replace the editable buffer with an expanded spelling.
+#[derive(Default)]
+struct Reading {
+    text: String,
+    ends: Vec<(usize, usize)>,
+}
+
+impl Reading {
+    fn decode(scheme: &ShuangpinScheme, code: &str) -> Self {
+        // Interjections without a vowel have no portable two-key layout.
+        // A trailing separator explicitly chooses the bare pronunciation.
+        if let Some(raw @ ("m" | "n" | "ng" | "hm" | "hng")) = code.strip_suffix('\'') {
+            return Self {
+                text: raw.to_owned(),
+                ends: vec![(raw.len(), code.len())],
+            };
+        }
+        let mut result = Self::default();
+        let mut offset = 0;
+        while let Some(pair) = code.get(offset..offset + 2) {
+            let Some(syllable) = scheme.decode(pair) else {
+                break;
+            };
+            if offset != 0 {
+                result.text.push('\'');
+            }
+            result.text.push_str(syllable);
+            offset += 2;
+            offset += usize::from(code.as_bytes().get(offset) == Some(&b'\''));
+            result.ends.push((result.text.len(), offset));
+        }
+        result
+    }
+
+    fn used(&self) -> usize {
+        self.ends.last().map_or(0, |&(_, raw)| raw)
+    }
+
+    fn choices(
+        &self,
+        scheme: &ShuangpinScheme,
+        code: &str,
+        fuzzy: FuzzyPairs,
+        singles: bool,
+    ) -> Vec<Choice> {
+        let mut result = if singles {
+            single_characters(&self.text)
+        } else {
+            syllable_choices(&self.text, fuzzy)
+        };
+        result.retain_mut(|item| {
+            let end = item.used - usize::from(self.text[..item.used].ends_with('\''));
+            let Ok(index) = self.ends.binary_search_by_key(&end, |&(pos, _)| pos) else {
+                return false;
+            };
+            item.used = self.ends[index].1;
+            item.exact &= item.used == code.len();
+            true
+        });
+        if (singles && !self.ends.is_empty()) || code.is_empty() || code.ends_with('\'') {
+            return result;
+        }
+        if code.len() == self.used() + 1 {
+            let first = code.as_bytes()[self.used()] as char;
+            let mut completions = syllable_prefix(&self.text, &scheme.prefixes(first), code.len());
+            completions.extend(result);
+            return completions;
+        }
+        let Some(last) = code.len().checked_sub(2) else {
+            return result;
+        };
+        let (head, pair) = code.split_at(last);
+        let leading = if head.is_empty() {
+            ""
+        } else if let Some(&(end, _)) = self.ends.iter().find(|&&(_, pos)| pos == last) {
+            &self.text[..end]
+        } else {
+            return result;
+        };
+        // Keep standard single syllables (notably hk = huai). Supplement
+        // word-final readings only when the alternative forms a real word.
+        let alias = if scheme.id == "xiaohe" && !leading.is_empty() {
+            match pair.as_bytes()[1] {
+                b'k' => scheme
+                    .decode(&format!("{}c", &pair[..1]))
+                    .filter(|s| s.ends_with("ao")),
+                b'b' => scheme
+                    .decode(&format!("{}o", &pair[..1]))
+                    .filter(|s| s.ends_with("uo")),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let alternate = scheme.alternate(pair);
+        if let Some(other) = alternate.or(alias) {
+            let insert = result.partition_point(|item| item.exact);
+            let mut alternatives = syllable_prefix(leading, &[other], code.len());
+            alternatives.retain(|alt| {
+                if let Some(existing) = result
+                    .iter_mut()
+                    .find(|item| item.candidate.text == alt.candidate.text)
+                {
+                    if alternate.is_some() {
+                        existing.candidate.comment.push('/');
+                        existing.candidate.comment.push_str(&alt.candidate.comment);
+                    }
+                    return false;
+                }
+                true
+            });
+            result.splice(insert..insert, alternatives);
+        }
+        result
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct Pinyin {
     code: String,
@@ -98,6 +219,7 @@ pub(super) struct Pinyin {
     correct_gn: bool,
     pub(super) fuzzy: FuzzyPairs,
     pub(super) keys: KeyBindings,
+    pub(super) scheme: Option<Arc<ShuangpinScheme>>,
     pub(super) punctuation: punctuation::State,
     pub(super) phrases: Arc<PhraseBook>,
     pub(super) counts: Option<Arc<Frequencies>>,
@@ -118,6 +240,7 @@ impl Default for Pinyin {
             correct_gn: false,
             fuzzy: FuzzyPairs::default(),
             keys: KeyBindings::default(),
+            scheme: None,
             punctuation: punctuation::State::default(),
             phrases: Arc::default(),
             counts: None,
@@ -146,7 +269,12 @@ impl Pinyin {
             .find(|c: char| c.is_ascii_uppercase())
             .unwrap_or(self.code.len());
         let (pinyin, suffix) = self.code.split_at(split);
-        self.choices = choices(pinyin, self.correct_gn, self.fuzzy);
+        let reading = self.scheme.as_ref().map(|s| Reading::decode(s, pinyin));
+        self.choices = if let (Some(scheme), Some(reading)) = (&self.scheme, &reading) {
+            reading.choices(scheme, pinyin, self.fuzzy, false)
+        } else {
+            choices(pinyin, self.correct_gn, self.fuzzy)
+        };
         if let Some(counts) = &self.counts
             && !counts.is_empty()
             && self.choices.len() > 1
@@ -163,7 +291,16 @@ impl Pinyin {
                 })
             });
         }
-        self.phrases.apply(pinyin, &mut self.choices);
+        if let Some(reading) = reading
+            && reading.used() == pinyin.len()
+        {
+            self.phrases.apply(
+                &reading.text.replace('\'', ""),
+                pinyin.len(),
+                &mut self.choices,
+            );
+        }
+        self.phrases.apply(pinyin, pinyin.len(), &mut self.choices);
         if !suffix.is_empty() {
             self.choices.retain_mut(|item| {
                 if item.used != split {
@@ -204,6 +341,20 @@ impl Pinyin {
 
     fn mixed(&self) -> bool {
         self.code.bytes().any(|ch| ch.is_ascii_uppercase())
+    }
+
+    fn accepts_semicolon(&self) -> bool {
+        let Some(scheme) = &self.scheme else {
+            return false;
+        };
+        let head = self.code[..self.cursor]
+            .rsplit('\'')
+            .next()
+            .unwrap_or_default();
+        head.len() % 2 == 1
+            && scheme
+                .decode(&format!("{};", &head[head.len() - 1..]))
+                .is_some()
     }
 
     fn insert(&mut self, ch: char) {
@@ -281,6 +432,10 @@ impl Pinyin {
                 self.insert(ch);
                 consumed = true;
             }
+            Input::Key(key) if key.kind == KeyKind::Char(';') && self.accepts_semicolon() => {
+                self.insert(';');
+                consumed = true;
+            }
             Input::Key(key) => {
                 consumed = true;
                 match self.keys.resolve(key) {
@@ -333,7 +488,12 @@ impl Pinyin {
                     KeyKind::Digit(0) if self.singles => self.refresh(),
                     KeyKind::Digit(0) if self.mixed() => {}
                     KeyKind::Digit(0) => {
-                        let mut choices = single_characters(&self.code);
+                        let mut choices = if let Some(scheme) = &self.scheme {
+                            Reading::decode(scheme, &self.code)
+                                .choices(scheme, &self.code, self.fuzzy, true)
+                        } else {
+                            single_characters(&self.code)
+                        };
                         let available = self.expansion_budget();
                         choices.retain(|item| {
                             item.candidate.text.encode_utf16().count() <= available + item.used

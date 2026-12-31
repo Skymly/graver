@@ -9,11 +9,15 @@ use graver_ipc::Settings;
 
 use crate::learning::Learning;
 
+mod shuangpin;
+pub(crate) use shuangpin::Shuangpin;
+
 #[derive(Default)]
 pub(crate) struct Store {
     path: Option<PathBuf>,
     current: RwLock<(Settings, bool)>,
     phrases: RwLock<Phrases>,
+    shuangpin: RwLock<Option<Shuangpin>>,
     pub learning: Learning,
     writer: Mutex<()>,
 }
@@ -96,6 +100,7 @@ impl Store {
             .as_micros() as u64;
         Self {
             learning: Learning::open(path.with_file_name("frequency-v1.json")),
+            shuangpin: RwLock::new(shuangpin::load(&path)),
             path: Some(path),
             current: RwLock::new((settings, settings_recovered)),
             phrases: RwLock::new(Phrases {

@@ -1,12 +1,13 @@
 use crate::settings::{Phrases, Store};
 use graver_engine::{
     Engine, FuzzyPairs, Input, KeyBindings, KeyEvent, KeyKind, Modifiers, PhraseBook, Punctuation,
-    Update,
+    ShuangpinScheme, Update,
 };
 use graver_ipc::{
-    CandidateMessage, KeyKindMessage, KeyMessage, PROTOCOL_VERSION, ProtocolError, Request,
-    Response, Settings, decode_request,
+    CandidateMessage, InputMode, KeyKindMessage, KeyMessage, PROTOCOL_VERSION, ProtocolError,
+    Request, Response, SchemeId, Settings, decode_request,
 };
+use std::sync::Arc;
 
 pub fn dispatch(engine: &mut Engine, request: Request) -> Response {
     dispatch_with(engine, request, &Store::default())
@@ -48,6 +49,52 @@ pub(crate) fn dispatch_with(engine: &mut Engine, request: Request, store: &Store
     }
 
     match request {
+        Request::GetShuangpin { id, scheme, .. } => {
+            let state = store.shuangpin();
+            let selected = preset(scheme).unwrap_or(state.scheme);
+            Response::Shuangpin {
+                v: PROTOCOL_VERSION,
+                id,
+                revision: state.revision,
+                source: selected.source(),
+                recovered: state.recovered,
+            }
+        }
+        Request::SaveShuangpin {
+            id,
+            revision,
+            source,
+            validate_only,
+            ..
+        } => {
+            let error = |message| Response::Error {
+                v: PROTOCOL_VERSION,
+                id,
+                message,
+            };
+            let scheme = match ShuangpinScheme::parse(&source) {
+                Ok(value) => Arc::new(value),
+                Err(reason) => return error(format!("shuangpin:invalid:{reason}")),
+            };
+            let state = if validate_only {
+                store.shuangpin()
+            } else {
+                match store.save_shuangpin(revision, scheme) {
+                    Ok(state) => state,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        return error("shuangpin:conflict".into());
+                    }
+                    Err(_) => return error("shuangpin:write".into()),
+                }
+            };
+            Response::Shuangpin {
+                v: PROTOCOL_VERSION,
+                id,
+                revision: state.revision,
+                source,
+                recovered: state.recovered,
+            }
+        }
         Request::LearningCount { id, .. } | Request::ClearLearning { id, .. } => {
             let clear = matches!(request, Request::ClearLearning { .. });
             match store.learning.check(clear) {
@@ -144,6 +191,9 @@ pub(crate) fn dispatch_with(engine: &mut Engine, request: Request, store: &Store
                     settings.fuzzy_retroflex,
                 );
                 engine.set_key_bindings(bindings(settings));
+                engine.set_shuangpin((settings.input_mode == InputMode::Shuangpin).then(|| {
+                    preset(settings.shuangpin_scheme).unwrap_or_else(|| store.shuangpin().scheme)
+                }));
                 let f = settings.fuzzy;
                 engine.set_fuzzy_pairs(FuzzyPairs {
                     z_zh: f.z_zh || settings.fuzzy_retroflex,
@@ -168,6 +218,12 @@ pub(crate) fn dispatch_with(engine: &mut Engine, request: Request, store: &Store
             update_response(id, update, settings, engine)
         }
     }
+}
+
+fn preset(id: SchemeId) -> Option<Arc<ShuangpinScheme>> {
+    (id != SchemeId::Custom).then(|| {
+        ShuangpinScheme::preset(id.name()).expect("all preset IDs are compiled into the engine")
+    })
 }
 
 fn bindings(s: Settings) -> KeyBindings {
@@ -228,6 +284,16 @@ fn update_response(id: u64, update: Update, settings: Settings, engine: &Engine)
         .key_bindings()
         .filter(|_| !update.preedit.is_empty())
         .unwrap_or_else(|| bindings(settings));
+    let (input_mode, shuangpin_scheme) = if update.preedit.is_empty() {
+        (settings.input_mode, settings.shuangpin_scheme)
+    } else if let Some(scheme) = engine.shuangpin() {
+        (
+            InputMode::Shuangpin,
+            SchemeId::from_name(scheme.id).unwrap_or(SchemeId::Custom),
+        )
+    } else {
+        (InputMode::FullPinyin, settings.shuangpin_scheme)
+    };
     Response::Update {
         v: PROTOCOL_VERSION,
         id,
@@ -247,6 +313,8 @@ fn update_response(id: u64, update: Update, settings: Settings, engine: &Engine)
         page_tab: keys.page_tab,
         bracket_select: keys.bracket_select,
         second_third_semicolon_quote: keys.second_third_semicolon_quote,
+        input_mode,
+        shuangpin_scheme,
         candidates: update
             .candidates
             .into_iter()
@@ -277,6 +345,41 @@ mod tests {
                 alt: false,
             },
         }
+    }
+
+    #[test]
+    fn settings_do_not_reinterpret_an_in_flight_double_pinyin_pair() {
+        let previous = Store::configured(Settings {
+            input_mode: InputMode::Shuangpin,
+            ..Settings::default()
+        });
+        let next = Store::configured(Settings {
+            input_mode: InputMode::Shuangpin,
+            shuangpin_scheme: SchemeId::Ms2003,
+            ..Settings::default()
+        });
+        let mut engine = Engine::pinyin();
+        for (index, ch) in "nihc".char_indices() {
+            let store = if index == 0 { &previous } else { &next };
+            let reply = dispatch_with(&mut engine, character(index as u64 + 1, ch), store);
+            assert!(matches!(
+                reply,
+                Response::Update {
+                    shuangpin_scheme: SchemeId::Xiaohe,
+                    input_mode: InputMode::Shuangpin,
+                    ..
+                }
+            ));
+        }
+        let reply = dispatch_with(&mut engine, character(5, '.'), &next);
+        assert!(
+            matches!(reply,Response::Update{shuangpin_scheme:SchemeId::Ms2003,commit:Some(text),..} if text=="你好。")
+        );
+        for (index, ch) in "bzj;".char_indices() {
+            dispatch_with(&mut engine, character(index as u64 + 6, ch), &next);
+        }
+        let reply = dispatch_with(&mut engine, character(10, '!'), &next);
+        assert!(matches!(reply,Response::Update{commit:Some(text),..} if text=="北京！"));
     }
 
     #[test]

@@ -59,7 +59,7 @@ impl PhraseBook {
         out
     }
 
-    pub(super) fn apply(&self, code: &str, choices: &mut Vec<Choice>) {
+    pub(super) fn apply(&self, code: &str, used: usize, choices: &mut Vec<Choice>) {
         let Some(entries) = self.entries.get(code) else {
             return;
         };
@@ -73,7 +73,7 @@ impl PhraseBook {
                         text: text.clone(),
                         comment: "自定义短语".into(),
                     },
-                    used: code.len(),
+                    used,
                     exact: false,
                 },
             );

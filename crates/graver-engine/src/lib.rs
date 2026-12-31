@@ -14,12 +14,14 @@ pub use dictionary::FuzzyPairs;
 pub use phrases::PhraseBook;
 pub use pinyin::KeyBindings;
 pub use punctuation::Punctuation;
+pub use shuangpin::ShuangpinScheme;
 
 mod dictionary;
 mod phrases;
 mod pinyin;
 pub mod pinyin_min;
 mod punctuation;
+pub mod shuangpin;
 
 /// Counts for explicitly confirmed entries of the offline dictionary only.
 pub type Frequencies = BTreeMap<String, u32>;
@@ -133,6 +135,18 @@ impl Engine {
 
     pub fn key_bindings(&self) -> Option<KeyBindings> {
         self.pinyin.as_ref().map(|p| p.keys)
+    }
+
+    pub fn set_shuangpin(&mut self, scheme: Option<Arc<ShuangpinScheme>>) {
+        if let Some(pinyin) = &mut self.pinyin
+            && self.preedit.is_empty()
+        {
+            pinyin.scheme = scheme;
+        }
+    }
+
+    pub fn shuangpin(&self) -> Option<&ShuangpinScheme> {
+        self.pinyin.as_ref()?.scheme.as_deref()
     }
 
     /// Reapplying the same settings preserves quote and number context.

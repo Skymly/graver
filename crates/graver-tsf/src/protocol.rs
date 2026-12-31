@@ -81,6 +81,8 @@ pub struct CompositionUpdate {
     pub page_tab: bool,
     pub bracket_select: bool,
     pub second_third_semicolon_quote: bool,
+    pub shuangpin: bool,
+    pub shuangpin_scheme: &'static str,
 }
 
 impl Default for CompositionUpdate {
@@ -109,6 +111,8 @@ impl Default for CompositionUpdate {
             page_tab: false,
             bracket_select: true,
             second_third_semicolon_quote: false,
+            shuangpin: false,
+            shuangpin_scheme: "xiaohe",
         }
     }
 }
@@ -244,7 +248,24 @@ pub fn parse_response(payload: &[u8]) -> Result<ClientResponse, ProtocolError> {
             if page_brackets && bracket_select {
                 return Err(ProtocolError::Invalid);
             }
+            let shuangpin = match value
+                .field("input_mode")
+                .map_or(Ok("full_pinyin"), Json::as_str)?
+            {
+                "full_pinyin" => false,
+                "shuangpin" => true,
+                _ => return Err(ProtocolError::Invalid),
+            };
+            let scheme = value
+                .field("shuangpin_scheme")
+                .map_or(Ok("xiaohe"), Json::as_str)?;
+            let shuangpin_scheme = ["xiaohe", "ms2003", "ziranma", "sougou", "abc", "custom"]
+                .into_iter()
+                .find(|name| *name == scheme)
+                .ok_or(ProtocolError::Invalid)?;
             Ok(ClientResponse::Update(CompositionUpdate {
+                shuangpin,
+                shuangpin_scheme,
                 id,
                 preedit,
                 cursor,
@@ -735,6 +756,25 @@ mod tests {
                 message: "unsupported protocol version 99".into(),
             }
         );
+    }
+
+    #[test]
+    fn double_pinyin_modes_and_semicolon_are_lossless() {
+        let frame = |mode: &str, scheme: &str| {
+            format!(
+                r#"{{"op":"update","v":1,"id":1,"preedit":"bzj;","candidates":[{{"text":"北京"}}],"commit":null,"consumed":true,"input_mode":"{mode}","shuangpin_scheme":"{scheme}"}}"#
+            )
+        };
+        assert!(
+            matches!(parse_response(frame("shuangpin","ms2003").as_bytes()).unwrap(),
+            ClientResponse::Update(CompositionUpdate {shuangpin:true,shuangpin_scheme:"ms2003",preedit,..}) if preedit=="bzj;")
+        );
+        for (mode, scheme) in [("shuangpin", "bad"), ("illegal", "xiaohe")] {
+            assert_eq!(
+                parse_response(frame(mode, scheme).as_bytes()),
+                Err(ProtocolError::Invalid)
+            );
+        }
     }
 
     #[test]
