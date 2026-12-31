@@ -118,6 +118,22 @@ impl Request {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FuzzyPairs {
+    pub z_zh: bool,
+    pub c_ch: bool,
+    pub s_sh: bool,
+    pub l_n: bool,
+    pub f_h: bool,
+    pub r_l: bool,
+    pub an_ang: bool,
+    pub en_eng: bool,
+    pub in_ing: bool,
+    pub ian_iang: bool,
+    pub uan_uang: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
@@ -135,6 +151,22 @@ pub struct Settings {
     pub full_width: bool,
     #[serde(default)]
     pub auto_pair_punctuation: bool,
+    #[serde(default = "enabled")]
+    pub page_pgup_pgdn: bool,
+    #[serde(default = "enabled")]
+    pub page_minus_equal: bool,
+    #[serde(default)]
+    pub page_comma_period: bool,
+    #[serde(default)]
+    pub page_brackets: bool,
+    #[serde(default)]
+    pub page_tab: bool,
+    #[serde(default = "enabled")]
+    pub bracket_select: bool,
+    #[serde(default)]
+    pub second_third_semicolon_quote: bool,
+    #[serde(default)]
+    pub fuzzy: FuzzyPairs,
 }
 
 fn enabled() -> bool {
@@ -153,13 +185,27 @@ impl Default for Settings {
             chinese_punctuation: true,
             full_width: false,
             auto_pair_punctuation: false,
+            page_pgup_pgdn: true,
+            page_minus_equal: true,
+            page_comma_period: false,
+            page_brackets: false,
+            page_tab: false,
+            bracket_select: true,
+            second_third_semicolon_quote: false,
+            fuzzy: FuzzyPairs::default(),
         }
     }
 }
 
 impl Settings {
-    pub fn valid(&self) -> bool {
-        (3..=9).contains(&self.page_size)
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if !(3..=9).contains(&self.page_size) {
+            return Err("每页候选数必须在 3 到 9 之间。");
+        }
+        if self.page_brackets && self.bracket_select {
+            return Err("方括号不能同时用于翻页和以词定字。");
+        }
+        Ok(())
     }
 }
 
@@ -189,6 +235,9 @@ pub enum KeyKindMessage {
     Down,
     PageUp,
     PageDown,
+    PanelPageUp,
+    PanelPageDown,
+    Tab,
     Delete,
     Digit { n: u8 },
     Other,
@@ -249,6 +298,20 @@ pub enum Response {
         full_width: bool,
         #[serde(default)]
         auto_pair_punctuation: bool,
+        #[serde(default = "enabled")]
+        page_pgup_pgdn: bool,
+        #[serde(default = "enabled")]
+        page_minus_equal: bool,
+        #[serde(default)]
+        page_comma_period: bool,
+        #[serde(default)]
+        page_brackets: bool,
+        #[serde(default)]
+        page_tab: bool,
+        #[serde(default = "enabled")]
+        bracket_select: bool,
+        #[serde(default)]
+        second_third_semicolon_quote: bool,
         commit: Option<String>,
         #[serde(default)]
         commit_cursor_back: usize,
@@ -353,6 +416,37 @@ mod tests {
         let response = Response::Pong { v: 1, id: 1 };
         let json = serde_json::to_string(&response).unwrap();
         assert!(json.contains("\"op\":\"pong\""));
+    }
+
+    #[test]
+    fn paging_defaults_are_compatible_and_modifiers_are_not_bindable() {
+        let mut value = serde_json::json!({"page_size":5,"vertical":false,"correct_gn":false,"fuzzy_retroflex":false});
+        assert_eq!(
+            serde_json::from_value::<Settings>(value.clone()).unwrap(),
+            Settings::default()
+        );
+        value["fuzzy"] = serde_json::json!({"z_zh":true});
+        value["page_brackets"] = true.into();
+        let mut settings: Settings = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(
+            settings.fuzzy,
+            FuzzyPairs {
+                z_zh: true,
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            settings.validate(),
+            Err("方括号不能同时用于翻页和以词定字。")
+        );
+        settings.bracket_select = false;
+        assert_eq!(settings.validate(), Ok(()));
+        value["bracket_select"] = false.into();
+        for modifier in ["ctrl", "alt", "ctrl_tab", "alt_next"] {
+            let mut invalid = value.clone();
+            invalid[modifier] = true.into();
+            assert!(serde_json::from_value::<Settings>(invalid).is_err());
+        }
     }
 
     #[test]

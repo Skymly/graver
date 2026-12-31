@@ -14,7 +14,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use graver_engine::Engine;
-use graver_ipc::{FrameDecoder, ProtocolError, decode_request, encode_response};
+use graver_ipc::{FrameDecoder, ProtocolError, encode_response};
 use windows::{
     Win32::{
         Foundation::{
@@ -38,7 +38,7 @@ use windows::{
 };
 
 use crate::{
-    ServiceError, dispatch::dispatch_with, security::CurrentUserPipeSecurity, settings::Store,
+    ServiceError, dispatch::dispatch_frame, security::CurrentUserPipeSecurity, settings::Store,
 };
 
 const MAX_SESSIONS: usize = 64;
@@ -183,8 +183,7 @@ fn session(pipe: &mut Pipe, settings: &Store, timeouts: Timeouts) -> Result<(), 
             deadline = Instant::now() + timeouts.io;
         }
         for payload in frames {
-            let request = decode_request(&payload)?;
-            let response = dispatch_with(&mut engine, request, settings);
+            let response = dispatch_frame(&mut engine, &payload, settings)?;
             match pipe.write_all(&encode_response(&response)?, timeouts.io) {
                 Ok(()) => {}
                 Err(ServiceError::Disconnected) => return Ok(()),
@@ -414,6 +413,16 @@ mod tests {
             assert_eq!(start.chinese_punctuation, settings.chinese_punctuation);
             assert_eq!(start.full_width, settings.full_width);
             assert_eq!(start.auto_pair_punctuation, settings.auto_pair_punctuation);
+            assert_eq!(start.page_pgup_pgdn, settings.page_pgup_pgdn);
+            assert_eq!(start.page_tab, settings.page_tab);
+            assert_eq!(start.page_minus_equal, settings.page_minus_equal);
+            assert_eq!(start.page_comma_period, settings.page_comma_period);
+            assert_eq!(start.page_brackets, settings.page_brackets);
+            assert_eq!(start.bracket_select, settings.bracket_select);
+            assert_eq!(
+                start.second_third_semicolon_quote,
+                settings.second_third_semicolon_quote
+            );
             test(&mut client);
             drop(client);
             server.join().unwrap().unwrap();
@@ -469,6 +478,118 @@ mod tests {
                 assert!(!press(client, Char('(')).consumed);
             },
         );
+    }
+
+    #[test]
+    fn paging_panel_and_short_page_actions_cross_the_real_pipe() {
+        use graver_tsf::KeyKind::*;
+        let settings = graver_ipc::Settings {
+            page_pgup_pgdn: false,
+            page_tab: true,
+            page_minus_equal: false,
+            page_comma_period: true,
+            page_brackets: true,
+            bracket_select: false,
+            second_third_semicolon_quote: true,
+            ..Default::default()
+        };
+        with_pinyin(settings, |client| {
+            for c in "shi".chars() {
+                press(client, Char(c));
+            }
+            assert!(!press(client, PageDown).consumed);
+            assert_eq!(press(client, PanelPageDown).page, 1);
+            assert_eq!(press(client, PanelPageUp).page, 0);
+            assert_eq!(press(client, Tab).page, 1);
+            assert_eq!(press(client, Char(',')).page, 0);
+            let next = press(client, Char(']'));
+            assert_eq!(next.page, 1);
+            assert_eq!(
+                press(client, Char('\'')).commit.as_ref(),
+                Some(&next.candidates[2])
+            );
+            for c in "iPhone".chars() {
+                press(client, Char(c));
+            }
+            for mark in [';', '\''] {
+                let update = press(client, Char(mark));
+                assert_eq!(update.preedit, "iPhone");
+                assert_eq!(update.candidates, ["iPhone"]);
+                assert!(update.consumed && update.commit.is_none());
+            }
+            assert_eq!(press(client, Enter).commit.as_deref(), Some("iPhone"));
+        });
+    }
+
+    #[test]
+    fn granular_fuzzy_pair_and_legacy_switch_reach_the_service() {
+        use graver_tsf::KeyKind::{Char, Escape};
+        for (z_zh, legacy) in [(false, false), (true, false), (false, true)] {
+            let settings = graver_ipc::Settings {
+                fuzzy: graver_ipc::FuzzyPairs {
+                    z_zh,
+                    ..Default::default()
+                },
+                fuzzy_retroflex: legacy,
+                page_size: 9,
+                ..Default::default()
+            };
+            with_pinyin(settings, |client| {
+                for (code, word, present) in [
+                    ("zongguo", "中国", z_zh || legacy),
+                    ("surufa", "输入法", legacy),
+                ] {
+                    let mut page = None;
+                    for ch in code.chars() {
+                        page = Some(press(client, Char(ch)));
+                    }
+                    assert_eq!(
+                        page.unwrap().candidates.iter().any(|text| text == word),
+                        present,
+                        "{code}"
+                    );
+                    press(client, Escape);
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn invalid_key_map_is_rejected_before_writing_and_the_connection_remains_usable() {
+        let name = unique_pipe_name("conflict");
+        let server = serve_clients(&name, 1, 1);
+        let mut pipe = wait_client(&name);
+        let save = Request::SaveSettings {
+            v: 1,
+            id: 1,
+            settings: graver_ipc::Settings {
+                page_brackets: true,
+                ..Default::default()
+            },
+        };
+        let mut exchange = |request| {
+            pipe.write_all(&encode_request(&request).unwrap(), SHORT.io)
+                .unwrap();
+            read_response(&mut pipe).unwrap()
+        };
+        assert!(
+            matches!(exchange(save), Response::Error { id: 1, message, .. }
+            if message == "方括号不能同时用于翻页和以词定字。")
+        );
+        assert!(matches!(exchange(Request::GetSettings { v: 1, id: 2 }),
+            Response::Settings { id: 2, settings, .. } if settings == graver_ipc::Settings::default()));
+        let mut invalid = serde_json::to_value(graver_ipc::Settings::default()).unwrap();
+        invalid["ctrl_tab"] = "private draft".into();
+        let request = serde_json::json!({"op":"save_settings", "v":1, "id":3, "settings":invalid});
+        let frame = graver_ipc::encode_frame(request.to_string().as_bytes()).unwrap();
+        pipe.write_all(&frame, SHORT.io).unwrap();
+        assert!(
+            matches!(read_response(&mut pipe).unwrap(), Response::Error { id:3, message, .. }
+            if message.contains("Ctrl") && !message.contains("private draft"))
+        );
+        ping(&mut pipe);
+        drop(pipe);
+        server.join().unwrap();
     }
 
     const SHORT: Timeouts = Timeouts {

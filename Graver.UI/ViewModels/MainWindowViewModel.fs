@@ -21,7 +21,12 @@ type MainWindowViewModel(client: Ipc.Client, startService: unit -> Task<unit>) a
     let mutable startup = false
     let mutable startupStatus = ""
     let load = AsyncRelayCommand(Func<Task>(fun () -> this.Run(client.Read, "已连接本地服务")))
-    let save = AsyncRelayCommand(Func<Task>(fun () -> this.Run((fun () -> client.Save settings), "已保存，下次组字生效")))
+    let save =
+        AsyncRelayCommand(
+            Func<Task>(fun () ->
+                if this.CanSave then this.Run((fun () -> client.Save settings), "已保存，下次组字生效")
+                else Task.CompletedTask),
+            Func<bool>(fun () -> this.CanSave))
     let reset = AsyncRelayCommand(Func<Task>(fun () -> this.Run(client.Reset, "已恢复默认设置")))
     let clear = AsyncRelayCommand(Func<Task>(fun () -> this.ClearFrequency()))
     let cancel = RelayCommand(Action(fun () -> this.ConfirmClear(false)))
@@ -36,7 +41,8 @@ type MainWindowViewModel(client: Ipc.Client, startService: unit -> Task<unit>) a
 
     new() = MainWindowViewModel(Ipc.Client(Ipc.pipeName()), LocalService.start)
 
-    member _.Status = status
+    member private _.HasBracketConflict = settings.page_brackets && settings.bracket_select
+    member this.Status = if this.Ready && this.HasBracketConflict then Ipc.BracketConflict else status
     member _.Packaged = LocalService.packaged
     member _.StartCommand = start :> ICommand
     member _.StartupStatus = startupStatus
@@ -46,7 +52,7 @@ type MainWindowViewModel(client: Ipc.Client, startService: unit -> Task<unit>) a
     member _.Phrases = phrases
     member _.Ready = not busy && connected && Option.isSome saved
     member _.Idle = not busy
-    member this.CanSave = this.Ready && (needsRepair || saved <> Some settings)
+    member this.CanSave = this.Ready && not this.HasBracketConflict && (needsRepair || saved <> Some settings)
     member _.Sizes = [| 3 .. 9 |]
     member _.LoadCommand = load :> ICommand
     member _.SaveCommand = save :> ICommand
@@ -66,9 +72,69 @@ type MainWindowViewModel(client: Ipc.Client, startService: unit -> Task<unit>) a
     member this.CorrectGn
         with get() = settings.correct_gn
         and set value = this.Change({settings with correct_gn = value}, "CorrectGn")
-    member this.FuzzyRetroflex
-        with get() = settings.fuzzy_retroflex
-        and set value = this.Change({settings with fuzzy_retroflex = value}, "FuzzyRetroflex")
+    member this.PagePgUpPgDn
+        with get() = settings.page_pgup_pgdn
+        and set value = this.Change({settings with page_pgup_pgdn = value}, "PagePgUpPgDn")
+    member this.PageMinusEqual
+        with get() = settings.page_minus_equal
+        and set value = this.Change({settings with page_minus_equal = value}, "PageMinusEqual")
+    member this.PageCommaPeriod
+        with get() = settings.page_comma_period
+        and set value = this.Change({settings with page_comma_period = value}, "PageCommaPeriod")
+    member this.PageBrackets
+        with get() = settings.page_brackets
+        and set value = this.Change({settings with page_brackets = value}, "PageBrackets")
+    member this.PageTab
+        with get() = settings.page_tab
+        and set value = this.Change({settings with page_tab = value}, "PageTab")
+    member this.BracketSelect
+        with get() = settings.bracket_select
+        and set value = this.Change({settings with bracket_select = value}, "BracketSelect")
+    member this.SecondThirdSemicolonQuote
+        with get() = settings.second_third_semicolon_quote
+        and set value = this.Change({settings with second_third_semicolon_quote = value}, "SecondThirdSemicolonQuote")
+
+    // Keep the legacy switch intact until one of its three pairs is edited.
+    member private _.EffectiveFuzzy =
+        if settings.fuzzy_retroflex then {settings.fuzzy with z_zh = true; c_ch = true; s_sh = true}
+        else settings.fuzzy
+    member private this.ChangeRetroflex(fuzzy, name) =
+        if fuzzy <> this.EffectiveFuzzy then
+            this.Change({settings with fuzzy_retroflex = false; fuzzy = fuzzy}, name)
+    member this.FuzzyZZh
+        with get() = this.EffectiveFuzzy.z_zh
+        and set value = this.ChangeRetroflex({this.EffectiveFuzzy with z_zh = value}, "FuzzyZZh")
+    member this.FuzzyCCh
+        with get() = this.EffectiveFuzzy.c_ch
+        and set value = this.ChangeRetroflex({this.EffectiveFuzzy with c_ch = value}, "FuzzyCCh")
+    member this.FuzzySSh
+        with get() = this.EffectiveFuzzy.s_sh
+        and set value = this.ChangeRetroflex({this.EffectiveFuzzy with s_sh = value}, "FuzzySSh")
+    member this.FuzzyLN
+        with get() = settings.fuzzy.l_n
+        and set value = this.Change({settings with fuzzy = {settings.fuzzy with l_n = value}}, "FuzzyLN")
+    member this.FuzzyFH
+        with get() = settings.fuzzy.f_h
+        and set value = this.Change({settings with fuzzy = {settings.fuzzy with f_h = value}}, "FuzzyFH")
+    member this.FuzzyRL
+        with get() = settings.fuzzy.r_l
+        and set value = this.Change({settings with fuzzy = {settings.fuzzy with r_l = value}}, "FuzzyRL")
+    member this.FuzzyAnAng
+        with get() = settings.fuzzy.an_ang
+        and set value = this.Change({settings with fuzzy = {settings.fuzzy with an_ang = value}}, "FuzzyAnAng")
+    member this.FuzzyEnEng
+        with get() = settings.fuzzy.en_eng
+        and set value = this.Change({settings with fuzzy = {settings.fuzzy with en_eng = value}}, "FuzzyEnEng")
+    member this.FuzzyInIng
+        with get() = settings.fuzzy.in_ing
+        and set value = this.Change({settings with fuzzy = {settings.fuzzy with in_ing = value}}, "FuzzyInIng")
+    member this.FuzzyIanIang
+        with get() = settings.fuzzy.ian_iang
+        and set value = this.Change({settings with fuzzy = {settings.fuzzy with ian_iang = value}}, "FuzzyIanIang")
+    member this.FuzzyUanUang
+        with get() = settings.fuzzy.uan_uang
+        and set value = this.Change({settings with fuzzy = {settings.fuzzy with uan_uang = value}}, "FuzzyUanUang")
+
     member this.ChinesePunctuation
         with get() = settings.chinese_punctuation
         and set value = this.Change({settings with chinese_punctuation = value}, "ChinesePunctuation")
@@ -96,6 +162,7 @@ type MainWindowViewModel(client: Ipc.Client, startService: unit -> Task<unit>) a
             this.OnPropertyChanged("Status")
             this.OnPropertyChanged("CanSave")
             this.OnPropertyChanged("CanStart")
+            save.NotifyCanExecuteChanged()
 
     member private this.UpdateLogin(toggle) =
         try
@@ -110,6 +177,7 @@ type MainWindowViewModel(client: Ipc.Client, startService: unit -> Task<unit>) a
     member private this.UpdateState() =
         for name in ["Ready"; "Idle"; "CanSave"; "CanStart"; "Status"; "Frequency"] do
             this.OnPropertyChanged(name)
+        save.NotifyCanExecuteChanged()
 
     member private this.ConfirmClear(value) =
         confirmingClear <- value
@@ -147,7 +215,11 @@ type MainWindowViewModel(client: Ipc.Client, startService: unit -> Task<unit>) a
             if recovered then "配置损坏，已回退并关闭词频学习。请检查并重新保存。"
             elif keep && settings <> value then "已重新连接，保留了未保存的更改。请核对后保存。"
             else message
-        for name in ["SizeIndex"; "Vertical"; "CorrectGn"; "FuzzyRetroflex"; "Learn"; "FixedFirst"
+        for name in ["SizeIndex"; "Vertical"; "CorrectGn"; "Learn"; "FixedFirst"
+                     "PagePgUpPgDn"; "PageMinusEqual"; "PageCommaPeriod"; "PageBrackets"; "PageTab"
+                     "BracketSelect"; "SecondThirdSemicolonQuote"
+                     "FuzzyZZh"; "FuzzyCCh"; "FuzzySSh"; "FuzzyLN"; "FuzzyFH"; "FuzzyRL"
+                     "FuzzyAnAng"; "FuzzyEnEng"; "FuzzyInIng"; "FuzzyIanIang"; "FuzzyUanUang"
                      "ChinesePunctuation"; "FullWidth"; "CanPair"; "AutoPairPunctuation"] do
             this.OnPropertyChanged(name)
 

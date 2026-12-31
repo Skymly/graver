@@ -1,11 +1,60 @@
-use crate::dictionary::{Choice, choices, single_characters};
+use crate::dictionary::{Choice, FuzzyPairs, choices, single_characters};
 use crate::{
-    Candidate, Frequencies, Input, KeyKind, MAX_PREEDIT_UTF16, PhraseBook, Update, punctuation,
+    Candidate, Frequencies, Input, KeyEvent, KeyKind, MAX_PREEDIT_UTF16, PhraseBook, Update,
+    punctuation,
 };
 use std::{cmp::Reverse, sync::Arc};
 
 // Leave room for a closing pair or a two-unit punctuation mark.
 const MAX_CODE: usize = MAX_PREEDIT_UTF16 - 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyBindings {
+    pub page_pgup_pgdn: bool,
+    pub page_minus_equal: bool,
+    pub page_comma_period: bool,
+    pub page_brackets: bool,
+    pub page_tab: bool,
+    pub bracket_select: bool,
+    pub second_third_semicolon_quote: bool,
+}
+
+impl Default for KeyBindings {
+    fn default() -> Self {
+        Self {
+            page_pgup_pgdn: true,
+            page_minus_equal: true,
+            page_comma_period: false,
+            page_brackets: false,
+            page_tab: false,
+            bracket_select: true,
+            second_third_semicolon_quote: false,
+        }
+    }
+}
+
+impl KeyBindings {
+    fn resolve(self, key: KeyEvent) -> KeyKind {
+        use KeyKind::*;
+        match key.kind {
+            Char(';') if self.second_third_semicolon_quote => Digit(2),
+            Char('\'') if self.second_third_semicolon_quote => Digit(3),
+            Char(';') => Down,
+            PageUp | PageDown if !self.page_pgup_pgdn || key.modifiers.shift => Other,
+            PanelPageUp => PageUp,
+            PanelPageDown => PageDown,
+            Char('-') if self.page_minus_equal => PageUp,
+            Char('=') if self.page_minus_equal => PageDown,
+            Char(',') if self.page_comma_period => PageUp,
+            Char('.') if self.page_comma_period => PageDown,
+            Char('[') if self.page_brackets => PageUp,
+            Char(']') if self.page_brackets => PageDown,
+            Tab if self.page_tab && key.modifiers.shift => PageUp,
+            Tab if self.page_tab => PageDown,
+            other => other,
+        }
+    }
+}
 
 // The editable code is ASCII. Derive the mode after each edit so deleting a
 // trigger (even in the middle) never leaves stale literal or mixed state.
@@ -47,7 +96,8 @@ pub(super) struct Pinyin {
     singles: bool,
     size: usize,
     correct_gn: bool,
-    fuzzy_retroflex: bool,
+    pub(super) fuzzy: FuzzyPairs,
+    pub(super) keys: KeyBindings,
     pub(super) punctuation: punctuation::State,
     pub(super) phrases: Arc<PhraseBook>,
     pub(super) counts: Option<Arc<Frequencies>>,
@@ -66,7 +116,8 @@ impl Default for Pinyin {
             singles: false,
             size: 5,
             correct_gn: false,
-            fuzzy_retroflex: false,
+            fuzzy: FuzzyPairs::default(),
+            keys: KeyBindings::default(),
             punctuation: punctuation::State::default(),
             phrases: Arc::default(),
             counts: None,
@@ -80,7 +131,7 @@ impl Pinyin {
     pub(super) fn configure(&mut self, size: usize, correct_gn: bool, fuzzy_retroflex: bool) {
         self.size = size.clamp(3, 9);
         self.correct_gn = correct_gn;
-        self.fuzzy_retroflex = fuzzy_retroflex;
+        self.fuzzy = FuzzyPairs::retroflex(fuzzy_retroflex);
     }
 
     fn refresh(&mut self) {
@@ -95,7 +146,7 @@ impl Pinyin {
             .find(|c: char| c.is_ascii_uppercase())
             .unwrap_or(self.code.len());
         let (pinyin, suffix) = self.code.split_at(split);
-        self.choices = choices(pinyin, self.correct_gn, self.fuzzy_retroflex);
+        self.choices = choices(pinyin, self.correct_gn, self.fuzzy);
         if let Some(counts) = &self.counts
             && !counts.is_empty()
             && self.choices.len() > 1
@@ -232,13 +283,7 @@ impl Pinyin {
             }
             Input::Key(key) => {
                 consumed = true;
-                let kind = match key.kind {
-                    KeyKind::Char(';') => KeyKind::Down,
-                    KeyKind::Char('-') => KeyKind::PageUp,
-                    KeyKind::Char('=') => KeyKind::PageDown,
-                    other => other,
-                };
-                match kind {
+                match self.keys.resolve(key) {
                     KeyKind::Char(ch)
                         if ch.is_ascii_alphabetic() || (ch == '\'' && self.cursor > 0) =>
                     {
@@ -251,7 +296,7 @@ impl Pinyin {
                         self.reset();
                     }
                     KeyKind::Escape => self.reset(),
-                    KeyKind::Char(ch @ ('[' | ']')) => {
+                    KeyKind::Char(ch @ ('[' | ']')) if self.keys.bracket_select => {
                         if let Some(choice) = self.choices.get(self.active) {
                             let mut chars = choice.candidate.text.chars();
                             if let Some(selected) = if ch == '[' {

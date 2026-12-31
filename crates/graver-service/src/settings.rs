@@ -45,7 +45,7 @@ fn read(path: &Path) -> io::Result<Settings> {
         return Err(io::ErrorKind::InvalidData.into());
     }
     let settings: Settings = serde_json::from_slice(&fs::read(path)?)?;
-    if !settings.valid() {
+    if settings.validate().is_err() {
         return Err(io::ErrorKind::InvalidData.into());
     }
     Ok(settings)
@@ -143,10 +143,13 @@ impl Store {
         *self.current.read().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub fn save(&self, settings: Settings) -> io::Result<()> {
-        if !settings.valid() {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
+    pub fn save(&self, settings: Settings) -> Result<(), &'static str> {
+        settings.validate()?;
+        self.persist_settings(settings)
+            .map_err(|_| "无法写入设置文件。")
+    }
+
+    fn persist_settings(&self, settings: Settings) -> io::Result<()> {
         let path = self.path.as_ref().ok_or(io::ErrorKind::Unsupported)?;
         // Serialize writers, not keystrokes: never hold the snapshot lock across I/O.
         let _guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());

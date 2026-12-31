@@ -30,12 +30,49 @@
                               SelectedIndex="{Binding SizeIndex, Mode=TwoWay}" AutomationProperties.Name="每页候选词数"/>
                     <CheckBox Grid.Column="2" Content="竖排显示" IsChecked="{Binding Vertical, Mode=TwoWay}"/>
                 </Grid>
-                <TextBlock Classes="muted" Text="空格选择高亮项，数字键直接选词。用 PgUp / PgDn 翻页。"/>
+                <TextBlock Classes="muted" Text="空格选择高亮项，数字键直接选词。"/>
+                <Expander Header="按键与翻页" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
+                    <StackPanel Spacing="6">
+                        <TextBlock Text="翻页键（上一页 / 下一页，可多选）"/>
+                        <UniformGrid Columns="2">
+                            <CheckBox Content="PgUp / PgDn" IsChecked="{Binding PagePgUpPgDn, Mode=TwoWay}"/>
+                            <CheckBox Content="Shift+Tab / Tab" IsChecked="{Binding PageTab, Mode=TwoWay}"/>
+                            <CheckBox Content="减号 / 等号 (- / =)" IsChecked="{Binding PageMinusEqual, Mode=TwoWay}"/>
+                            <CheckBox Content="逗号 / 句点 (, / .)" IsChecked="{Binding PageCommaPeriod, Mode=TwoWay}"/>
+                            <CheckBox Content="方括号 [ / ]" IsChecked="{Binding PageBrackets, Mode=TwoWay}"/>
+                        </UniformGrid>
+                        <CheckBox Content="以词定字：[ 取首字，] 取末字" IsChecked="{Binding BracketSelect, Mode=TwoWay}"/>
+                        <CheckBox Content="分号 (;) 选第二项，单引号 (') 选第三项" IsChecked="{Binding SecondThirdSemicolonQuote, Mode=TwoWay}"/>
+                        <TextBlock Classes="muted" Text="启用二三选后，分号不再移动高亮，单引号不再分隔音节。当前页没有对应项时，选择保持不变。"/>
+                        <TextBlock Classes="muted" Text="Ctrl 或 Alt 组合键始终交给当前应用。"/>
+                    </StackPanel>
+                </Expander>
                 <Separator Margin="0,6"/>
                 <TextBlock Classes="section" Text="拼音输入"/>
-                <CheckBox Content="模糊音：z / zh、c / ch、s / sh" IsChecked="{Binding FuzzyRetroflex, Mode=TwoWay}"/>
                 <CheckBox Content="拼写纠错：将误输的 gn 识别为 ng" IsChecked="{Binding CorrectGn, Mode=TwoWay}"/>
                 <TextBlock Classes="muted" Text="例如，开启纠错后，输入 gognping 也能找到“公平”。回车保留原始拼写。"/>
+                <Expander Header="模糊音" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
+                    <StackPanel Spacing="6">
+                        <TextBlock Text="声母"/>
+                        <UniformGrid Columns="3">
+                            <CheckBox Content="z / zh" IsChecked="{Binding FuzzyZZh, Mode=TwoWay}"/>
+                            <CheckBox Content="c / ch" IsChecked="{Binding FuzzyCCh, Mode=TwoWay}"/>
+                            <CheckBox Content="s / sh" IsChecked="{Binding FuzzySSh, Mode=TwoWay}"/>
+                            <CheckBox Content="l / n" IsChecked="{Binding FuzzyLN, Mode=TwoWay}"/>
+                            <CheckBox Content="f / h" IsChecked="{Binding FuzzyFH, Mode=TwoWay}"/>
+                            <CheckBox Content="r / l" IsChecked="{Binding FuzzyRL, Mode=TwoWay}"/>
+                        </UniformGrid>
+                        <TextBlock Text="韵母"/>
+                        <UniformGrid Columns="3">
+                            <CheckBox Content="an / ang" IsChecked="{Binding FuzzyAnAng, Mode=TwoWay}"/>
+                            <CheckBox Content="en / eng" IsChecked="{Binding FuzzyEnEng, Mode=TwoWay}"/>
+                            <CheckBox Content="in / ing" IsChecked="{Binding FuzzyInIng, Mode=TwoWay}"/>
+                            <CheckBox Content="ian / iang" IsChecked="{Binding FuzzyIanIang, Mode=TwoWay}"/>
+                            <CheckBox Content="uan / uang" IsChecked="{Binding FuzzyUanUang, Mode=TwoWay}"/>
+                        </UniformGrid>
+                        <TextBlock Classes="muted" Text="精确匹配的候选优先。选中模糊匹配的候选不会记录词频。"/>
+                    </StackPanel>
+                </Expander>
                 <Separator Margin="0,6"/>
                 <TextBlock Classes="section" Text="标点与全半角"/>
                 <StackPanel Orientation="Horizontal" Spacing="24">

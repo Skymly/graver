@@ -18,7 +18,7 @@ use windows::{
                 VK_OEM_1, VK_OEM_2, VK_OEM_3, VK_OEM_4, VK_OEM_5, VK_OEM_6, VK_OEM_7, VK_OEM_102,
                 VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_NEC_EQUAL, VK_OEM_PERIOD, VK_OEM_PLUS, VK_PRIOR,
                 VK_RETURN, VK_RIGHT, VK_RSHIFT, VK_RWIN, VK_SEPARATOR, VK_SHIFT, VK_SPACE,
-                VK_SUBTRACT, VK_UP,
+                VK_SUBTRACT, VK_TAB, VK_UP,
             },
             TextServices::{
                 ITfComposition, ITfCompositionSink, ITfCompositionSink_Impl, ITfContext,
@@ -54,11 +54,41 @@ enum Language {
     English,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct InputSettings {
     chinese_punctuation: bool,
     full_width: bool,
     auto_pair_punctuation: bool,
+    page_pgup_pgdn: bool,
+    page_minus_equal: bool,
+    page_comma_period: bool,
+    page_brackets: bool,
+    page_tab: bool,
+    bracket_select: bool,
+    second_third_semicolon_quote: bool,
+}
+
+impl From<&CompositionUpdate> for InputSettings {
+    fn from(update: &CompositionUpdate) -> Self {
+        Self {
+            chinese_punctuation: update.chinese_punctuation,
+            full_width: update.full_width,
+            auto_pair_punctuation: update.auto_pair_punctuation,
+            page_pgup_pgdn: update.page_pgup_pgdn,
+            page_minus_equal: update.page_minus_equal,
+            page_comma_period: update.page_comma_period,
+            page_brackets: update.page_brackets,
+            page_tab: update.page_tab,
+            bracket_select: update.bracket_select,
+            second_third_semicolon_quote: update.second_third_semicolon_quote,
+        }
+    }
+}
+
+impl Default for InputSettings {
+    fn default() -> Self {
+        Self::from(&CompositionUpdate::default())
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -217,7 +247,13 @@ impl Shared {
                 if address {
                     continue;
                 }
-                head.push(ch);
+                // Paging and selection do not insert their punctuation into
+                // the address prefix. Only a syllable separator can do so.
+                if ch.is_ascii_alphabetic()
+                    || (ch == '\'' && !settings.second_third_semicolon_quote)
+                {
+                    head.push(ch);
+                }
             }
             active = settings.active_after(active, key.kind);
             if !active {
@@ -326,11 +362,7 @@ impl Shared {
         self.waiting.take();
         let key = self.pending.take();
         // start_pinyin carries the initial snapshot but has no key decision.
-        self.settings.set(InputSettings {
-            chinese_punctuation: update.chinese_punctuation,
-            full_width: update.full_width,
-            auto_pair_punctuation: update.auto_pair_punctuation,
-        });
+        self.settings.set(InputSettings::from(&update));
         if connection.session_open() {
             self.idle.replace(Some(connection));
         }
@@ -1027,6 +1059,7 @@ pub(crate) fn map_virtual_key(vk: u32, shift: bool, ctrl: bool, alt: bool) -> Ke
         VK_DELETE => KeyKind::Delete,
         VK_PRIOR => KeyKind::PageUp,
         VK_NEXT => KeyKind::PageDown,
+        VK_TAB => KeyKind::Tab,
         VK_OEM_1 => symbol(';', ':'),
         VK_OEM_PLUS => symbol('=', '+'),
         VK_OEM_COMMA => symbol(',', '<'),
@@ -1133,15 +1166,17 @@ impl InputSettings {
                 }
             }
             KeyKind::Char('A'..='Z') => PreviewKey::Editing,
+            KeyKind::Tab if self.page_tab => PreviewKey::Editing,
             _ if key.shift => PreviewKey::Other,
             KeyKind::Char('a'..='z') => PreviewKey::Char,
+            KeyKind::PageUp | KeyKind::PageDown if self.page_pgup_pgdn => PreviewKey::Editing,
             KeyKind::Up
             | KeyKind::Down
             | KeyKind::Left
             | KeyKind::Right
             | KeyKind::Digit(0..=9)
-            | KeyKind::PageUp
-            | KeyKind::PageDown
+            | KeyKind::PanelPageUp
+            | KeyKind::PanelPageDown
             | KeyKind::Delete => PreviewKey::Editing,
             KeyKind::Backspace => PreviewKey::Backspace,
             KeyKind::Escape => PreviewKey::Escape,
@@ -1167,7 +1202,10 @@ impl InputSettings {
     fn active_after(self, active: bool, kind: KeyKind) -> bool {
         match kind {
             KeyKind::Char('a'..='z') => active || !self.full_width,
-            KeyKind::Char('A'..='Z' | ';' | '-' | '=' | '[' | ']' | '\'') => active,
+            KeyKind::Char('A'..='Z' | ';' | '\'') => active,
+            KeyKind::Char('-' | '=') => active && self.page_minus_equal,
+            KeyKind::Char(',' | '.') => active && self.page_comma_period,
+            KeyKind::Char('[' | ']') => active && (self.page_brackets || self.bracket_select),
             KeyKind::Char(_) | KeyKind::Escape | KeyKind::Enter => false,
             _ => active,
         }
@@ -1260,17 +1298,32 @@ mod tests {
             };
             let mut connection = Connection::new(&name);
             connection.activate_session();
-            deliver(
-                connection,
-                None,
-                CompositionUpdate {
+            let crate::ClientResponse::Update(initial) = crate::protocol::parse_response(
+                br#"{"op":"update","v":1,"id":1,"preedit":"","candidates":[],"commit":null,
+                    "consumed":false,"chinese_punctuation":true,"auto_pair_punctuation":true,
+                    "page_pgup_pgdn":false,"page_minus_equal":false,"page_comma_period":true,
+                    "page_brackets":true,"page_tab":true,"bracket_select":false,
+                    "second_third_semicolon_quote":true}"#,
+            )
+            .unwrap() else {
+                panic!("missing handshake update")
+            };
+            deliver(connection, None, initial);
+            assert_eq!(
+                shared.settings.get(),
+                InputSettings {
                     chinese_punctuation: true,
+                    full_width: false,
                     auto_pair_punctuation: true,
-                    ..Default::default()
-                },
+                    page_pgup_pgdn: false,
+                    page_minus_equal: false,
+                    page_comma_period: true,
+                    page_brackets: true,
+                    page_tab: true,
+                    bracket_select: false,
+                    second_third_semicolon_quote: true,
+                }
             );
-            assert!(shared.settings.get().chinese_punctuation);
-            assert!(shared.settings.get().auto_pair_punctuation);
             deliver(
                 shared.idle.take().unwrap(),
                 Some(KeyDecision::UpdatePreedit(String::new())),
@@ -1280,8 +1333,13 @@ mod tests {
                     ..Default::default()
                 },
             );
-            assert!(shared.settings.get().full_width);
-            assert!(!shared.settings.get().chinese_punctuation);
+            assert_eq!(
+                shared.settings.get(),
+                InputSettings {
+                    full_width: true,
+                    ..Default::default()
+                }
+            );
             let keys: ITfKeyEventSink = sink.cast().unwrap();
             unsafe { keys.OnSetFocus(false) }.unwrap();
             assert_eq!(shared.settings.get(), InputSettings::default());
@@ -1735,6 +1793,122 @@ mod tests {
             }
             assert!(shared.enqueue(map_virtual_key(0x0d, false, false, false)));
             assert!(!shared.active.get());
+        }
+    }
+
+    #[test]
+    fn physical_paging_is_opt_in_per_group_and_only_during_composition() {
+        for bits in 0..4 {
+            let pages = bits & 1 != 0;
+            let tab = bits & 2 != 0;
+            let settings = InputSettings {
+                page_pgup_pgdn: pages,
+                page_tab: tab,
+                ..Default::default()
+            };
+            for (vk, kind, shift, enabled) in [
+                (VK_PRIOR, KeyKind::PageUp, false, pages),
+                (VK_NEXT, KeyKind::PageDown, false, pages),
+                (VK_PRIOR, KeyKind::PageUp, true, false),
+                (VK_NEXT, KeyKind::PageDown, true, false),
+                (VK_TAB, KeyKind::Tab, false, tab),
+                (VK_TAB, KeyKind::Tab, true, tab),
+            ] {
+                let key = map_virtual_key(vk.0.into(), shift, false, false);
+                assert_eq!((key.kind, key.shift), (kind, shift));
+                assert_eq!(settings.predict(false, &key), Prediction::Pass);
+                assert_eq!(
+                    settings.predict(true, &key),
+                    if enabled {
+                        Prediction::Eat
+                    } else {
+                        Prediction::Pass
+                    }
+                );
+                for (ctrl, alt) in [(true, false), (false, true)] {
+                    let shortcut = map_virtual_key(vk.0.into(), shift, ctrl, alt);
+                    assert_eq!(settings.predict(true, &shortcut), Prediction::Pass);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn punctuation_bindings_keep_raw_characters_and_predict_the_next_digit() {
+        let defaults = InputSettings::default();
+        let plain = InputSettings {
+            page_minus_equal: false,
+            bracket_select: false,
+            ..defaults
+        };
+        let alternate = InputSettings {
+            page_pgup_pgdn: false,
+            page_comma_period: true,
+            page_brackets: true,
+            second_third_semicolon_quote: true,
+            ..plain
+        };
+        let digit = map_virtual_key(0x31, false, false, false);
+        for (settings, editing) in [(defaults, "-=[];'"), (plain, ";'"), (alternate, ",.[];'")] {
+            let shared = Shared::default();
+            shared.settings.set(settings);
+            for (vk, ch) in [
+                (VK_OEM_MINUS, '-'),
+                (VK_OEM_PLUS, '='),
+                (VK_OEM_COMMA, ','),
+                (VK_OEM_PERIOD, '.'),
+                (VK_OEM_4, '['),
+                (VK_OEM_6, ']'),
+                (VK_OEM_1, ';'),
+                (VK_OEM_7, '\''),
+            ] {
+                let key = map_virtual_key(vk.0.into(), false, false, false);
+                assert_eq!(key.kind, KeyKind::Char(ch));
+                assert_eq!(settings.predict(false, &key), Prediction::Pass);
+                assert_eq!(settings.predict(true, &key), Prediction::Eat);
+                shared.pending.set(Some(key));
+                shared.reconcile_activity("shi");
+                assert_eq!(
+                    settings.predict(shared.active.get(), &digit) == Prediction::Eat,
+                    editing.contains(ch),
+                    "{settings:?} {ch}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn page_keys_do_not_change_a_pending_address_prefix() {
+        let shared = Shared::default();
+        shared.visible.replace("www".into());
+        let key = |vk: VIRTUAL_KEY| map_virtual_key(vk.0.into(), false, false, false);
+        shared.pending.set(Some(key(VK_OEM_MINUS)));
+        assert!(shared.enqueue(key(VK_OEM_PERIOD)));
+        assert_eq!(
+            shared
+                .settings
+                .get()
+                .predict(shared.active.get(), &key(VK_NUMPAD9)),
+            Prediction::Eat
+        );
+        shared.settings.set(InputSettings {
+            page_comma_period: true,
+            page_minus_equal: false,
+            bracket_select: false,
+            second_third_semicolon_quote: true,
+            ..Default::default()
+        });
+        shared.visible.replace("https://example.org/".into());
+        for vk in [
+            VK_OEM_4,
+            VK_OEM_6,
+            VK_OEM_PLUS,
+            VK_OEM_MINUS,
+            VK_OEM_1,
+            VK_OEM_7,
+        ] {
+            assert!(shared.enqueue(key(vk)));
+            assert!(shared.active.get());
         }
     }
 

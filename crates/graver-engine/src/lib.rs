@@ -10,7 +10,9 @@
 
 use std::{collections::BTreeMap, sync::Arc};
 
+pub use dictionary::FuzzyPairs;
 pub use phrases::PhraseBook;
+pub use pinyin::KeyBindings;
 pub use punctuation::Punctuation;
 
 mod dictionary;
@@ -48,6 +50,9 @@ pub enum KeyKind {
     Down,
     PageUp,
     PageDown,
+    PanelPageUp,
+    PanelPageDown,
+    Tab,
     Delete,
     /// `1` through `9` select a candidate once a schema provides them.
     Digit(u8),
@@ -112,6 +117,22 @@ impl Engine {
         if let Some(pinyin) = &mut self.pinyin {
             pinyin.configure(size, correct_gn, fuzzy_retroflex);
         }
+    }
+
+    pub fn set_fuzzy_pairs(&mut self, pairs: FuzzyPairs) {
+        if let Some(pinyin) = &mut self.pinyin {
+            pinyin.fuzzy = pairs;
+        }
+    }
+
+    pub fn set_key_bindings(&mut self, bindings: KeyBindings) {
+        if let Some(pinyin) = &mut self.pinyin {
+            pinyin.keys = bindings;
+        }
+    }
+
+    pub fn key_bindings(&self) -> Option<KeyBindings> {
+        self.pinyin.as_ref().map(|p| p.keys)
     }
 
     /// Reapplying the same settings preserves quote and number context.

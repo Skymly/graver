@@ -1,11 +1,41 @@
 use crate::settings::{Phrases, Store};
-use graver_engine::{Engine, Input, KeyEvent, KeyKind, Modifiers, PhraseBook, Punctuation, Update};
+use graver_engine::{
+    Engine, FuzzyPairs, Input, KeyBindings, KeyEvent, KeyKind, Modifiers, PhraseBook, Punctuation,
+    Update,
+};
 use graver_ipc::{
-    CandidateMessage, KeyKindMessage, KeyMessage, PROTOCOL_VERSION, Request, Response, Settings,
+    CandidateMessage, KeyKindMessage, KeyMessage, PROTOCOL_VERSION, ProtocolError, Request,
+    Response, Settings, decode_request,
 };
 
 pub fn dispatch(engine: &mut Engine, request: Request) -> Response {
     dispatch_with(engine, request, &Store::default())
+}
+
+pub(crate) fn dispatch_frame(
+    engine: &mut Engine,
+    payload: &[u8],
+    store: &Store,
+) -> Result<Response, ProtocolError> {
+    match decode_request(payload) {
+        Ok(request) => Ok(dispatch_with(engine, request, store)),
+        Err(error) => {
+            // Unknown bindings are not a second configuration language. Only
+            // recover the envelope for a rejection; never echo submitted data.
+            if let Ok(value) = serde_json::from_slice::<serde_json::Value>(payload)
+                && value["op"] == "save_settings"
+                && value["v"] == PROTOCOL_VERSION
+                && let Some(id) = value["id"].as_u64()
+            {
+                return Ok(Response::Error {
+                    v: PROTOCOL_VERSION,
+                    id,
+                    message: "设置格式无效。仅支持预定义按键，不支持 Ctrl 或 Alt 组合键。".into(),
+                });
+            }
+            Err(error)
+        }
+    }
 }
 
 pub(crate) fn dispatch_with(engine: &mut Engine, request: Request, store: &Store) -> Response {
@@ -66,12 +96,12 @@ pub(crate) fn dispatch_with(engine: &mut Engine, request: Request, store: &Store
                 _ => None,
             };
             if let Some(settings) = write
-                && let Err(err) = store.save(settings)
+                && let Err(message) = store.save(settings)
             {
                 return Response::Error {
                     v: PROTOCOL_VERSION,
                     id,
-                    message: format!("settings: {}", err.kind()),
+                    message: message.into(),
                 };
             }
             let (settings, recovered) = store.snapshot();
@@ -82,16 +112,18 @@ pub(crate) fn dispatch_with(engine: &mut Engine, request: Request, store: &Store
                 recovered,
             }
         }
-        Request::StartPinyin { id, .. } => {
-            *engine = Engine::pinyin();
-            update_response(id, engine.handle(Input::Reset), store.snapshot().0)
-        }
         Request::Ping { id, .. } => Response::Pong {
             v: PROTOCOL_VERSION,
             id,
         },
-        Request::Reset { id, .. } | Request::Deactivate { id, .. } => {
-            update_response(id, engine.handle(Input::Reset), store.snapshot().0)
+        Request::StartPinyin { id, .. }
+        | Request::Reset { id, .. }
+        | Request::Deactivate { id, .. } => {
+            if matches!(request, Request::StartPinyin { .. }) {
+                *engine = Engine::pinyin();
+            }
+            let update = engine.handle(Input::Reset);
+            update_response(id, update, store.snapshot().0, engine)
         }
         Request::Key { id, key, .. } => {
             let (settings, _) = store.snapshot();
@@ -111,6 +143,21 @@ pub(crate) fn dispatch_with(engine: &mut Engine, request: Request, store: &Store
                     settings.correct_gn,
                     settings.fuzzy_retroflex,
                 );
+                engine.set_key_bindings(bindings(settings));
+                let f = settings.fuzzy;
+                engine.set_fuzzy_pairs(FuzzyPairs {
+                    z_zh: f.z_zh || settings.fuzzy_retroflex,
+                    c_ch: f.c_ch || settings.fuzzy_retroflex,
+                    s_sh: f.s_sh || settings.fuzzy_retroflex,
+                    l_n: f.l_n,
+                    f_h: f.f_h,
+                    r_l: f.r_l,
+                    an_ang: f.an_ang,
+                    en_eng: f.en_eng,
+                    in_ing: f.in_ing,
+                    ian_iang: f.ian_iang,
+                    uan_uang: f.uan_uang,
+                });
             }
             let update = engine.handle(Input::Key(to_key(key)));
             if let Some(word) = engine.take_selected_word()
@@ -118,8 +165,20 @@ pub(crate) fn dispatch_with(engine: &mut Engine, request: Request, store: &Store
             {
                 store.learning.record(word);
             }
-            update_response(id, update, settings)
+            update_response(id, update, settings, engine)
         }
+    }
+}
+
+fn bindings(s: Settings) -> KeyBindings {
+    KeyBindings {
+        page_pgup_pgdn: s.page_pgup_pgdn,
+        page_minus_equal: s.page_minus_equal,
+        page_comma_period: s.page_comma_period,
+        page_brackets: s.page_brackets,
+        page_tab: s.page_tab,
+        bracket_select: s.bracket_select,
+        second_third_semicolon_quote: s.second_third_semicolon_quote,
     }
 }
 
@@ -146,6 +205,9 @@ fn to_key(key: KeyMessage) -> KeyEvent {
         KeyKindMessage::Down => KeyKind::Down,
         KeyKindMessage::PageUp => KeyKind::PageUp,
         KeyKindMessage::PageDown => KeyKind::PageDown,
+        KeyKindMessage::PanelPageUp => KeyKind::PanelPageUp,
+        KeyKindMessage::PanelPageDown => KeyKind::PanelPageDown,
+        KeyKindMessage::Tab => KeyKind::Tab,
         KeyKindMessage::Delete => KeyKind::Delete,
         KeyKindMessage::Digit { n } => KeyKind::Digit(n),
         KeyKindMessage::Other => KeyKind::Other,
@@ -160,7 +222,12 @@ fn to_key(key: KeyMessage) -> KeyEvent {
     }
 }
 
-fn update_response(id: u64, update: Update, settings: Settings) -> Response {
+fn update_response(id: u64, update: Update, settings: Settings, engine: &Engine) -> Response {
+    // TSF must predict the same key map that started the current composition.
+    let keys = engine
+        .key_bindings()
+        .filter(|_| !update.preedit.is_empty())
+        .unwrap_or_else(|| bindings(settings));
     Response::Update {
         v: PROTOCOL_VERSION,
         id,
@@ -173,6 +240,13 @@ fn update_response(id: u64, update: Update, settings: Settings) -> Response {
         chinese_punctuation: settings.chinese_punctuation,
         full_width: settings.full_width,
         auto_pair_punctuation: settings.auto_pair_punctuation,
+        page_pgup_pgdn: keys.page_pgup_pgdn,
+        page_minus_equal: keys.page_minus_equal,
+        page_comma_period: keys.page_comma_period,
+        page_brackets: keys.page_brackets,
+        page_tab: keys.page_tab,
+        bracket_select: keys.bracket_select,
+        second_third_semicolon_quote: keys.second_third_semicolon_quote,
         candidates: update
             .candidates
             .into_iter()
@@ -203,6 +277,43 @@ mod tests {
                 alt: false,
             },
         }
+    }
+
+    #[test]
+    fn group_changes_are_visible_to_the_tip_at_a_composition_boundary() {
+        let previous = Store::default();
+        let next = Store::configured(Settings {
+            page_comma_period: true,
+            ..Settings::default()
+        });
+        let mut engine = Engine::pinyin();
+        dispatch_with(&mut engine, character(1, 's'), &previous);
+        for (id, c) in [(2, 'h'), (3, 'i')] {
+            let response = dispatch_with(&mut engine, character(id, c), &next);
+            assert!(matches!(
+                response,
+                Response::Update {
+                    page_comma_period: false,
+                    ..
+                }
+            ));
+        }
+        assert!(matches!(
+            dispatch_with(&mut engine, character(4, '.'), &next),
+            Response::Update { commit: Some(text), page_comma_period: true, .. } if text == "是。"
+        ));
+        for (id, c) in [(5, 's'), (6, 'h'), (7, 'i')] {
+            dispatch_with(&mut engine, character(id, c), &next);
+        }
+        assert!(matches!(
+            dispatch_with(&mut engine, character(8, '.'), &next),
+            Response::Update {
+                commit: None,
+                page: 1,
+                page_comma_period: true,
+                ..
+            }
+        ));
     }
 
     #[test]

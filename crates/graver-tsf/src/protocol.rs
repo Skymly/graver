@@ -32,6 +32,9 @@ pub enum KeyKind {
     Down,
     PageUp,
     PageDown,
+    PanelPageUp,
+    PanelPageDown,
+    Tab,
     Delete,
     Digit(u8),
     Other,
@@ -54,7 +57,7 @@ pub enum ClientRequest {
     Key { id: u64, key: KeyRequest },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompositionUpdate {
     pub id: u64,
     pub preedit: String,
@@ -71,6 +74,43 @@ pub struct CompositionUpdate {
     pub chinese_punctuation: bool,
     pub full_width: bool,
     pub auto_pair_punctuation: bool,
+    pub page_pgup_pgdn: bool,
+    pub page_minus_equal: bool,
+    pub page_comma_period: bool,
+    pub page_brackets: bool,
+    pub page_tab: bool,
+    pub bracket_select: bool,
+    pub second_third_semicolon_quote: bool,
+}
+
+impl Default for CompositionUpdate {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            preedit: String::new(),
+            commit: None,
+            commit_cursor_back: 0,
+            consumed: false,
+            candidates: Vec::new(),
+            comments: Vec::new(),
+            selected: 0,
+            page: 0,
+            pages: 0,
+            cursor: 0,
+            vertical: false,
+            chinese_punctuation: false,
+            full_width: false,
+            auto_pair_punctuation: false,
+            // Preserve the original v1 key map when a peer omits these flags.
+            page_pgup_pgdn: true,
+            page_minus_equal: true,
+            page_comma_period: false,
+            page_brackets: false,
+            page_tab: false,
+            bracket_select: true,
+            second_third_semicolon_quote: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -198,6 +238,12 @@ pub fn parse_response(payload: &[u8]) -> Result<ClientResponse, ProtocolError> {
                     return Err(ProtocolError::Invalid);
                 }
             }
+            let defaults = CompositionUpdate::default();
+            let page_brackets = value.bool_or("page_brackets", defaults.page_brackets)?;
+            let bracket_select = value.bool_or("bracket_select", defaults.bracket_select)?;
+            if page_brackets && bracket_select {
+                return Err(ProtocolError::Invalid);
+            }
             Ok(ClientResponse::Update(CompositionUpdate {
                 id,
                 preedit,
@@ -206,6 +252,17 @@ pub fn parse_response(payload: &[u8]) -> Result<ClientResponse, ProtocolError> {
                 chinese_punctuation: value.bool_or("chinese_punctuation", false)?,
                 full_width: value.bool_or("full_width", false)?,
                 auto_pair_punctuation: value.bool_or("auto_pair_punctuation", false)?,
+                page_pgup_pgdn: value.bool_or("page_pgup_pgdn", defaults.page_pgup_pgdn)?,
+                page_minus_equal: value.bool_or("page_minus_equal", defaults.page_minus_equal)?,
+                page_comma_period: value
+                    .bool_or("page_comma_period", defaults.page_comma_period)?,
+                page_brackets,
+                page_tab: value.bool_or("page_tab", defaults.page_tab)?,
+                bracket_select,
+                second_third_semicolon_quote: value.bool_or(
+                    "second_third_semicolon_quote",
+                    defaults.second_third_semicolon_quote,
+                )?,
                 selected,
                 page,
                 pages,
@@ -237,6 +294,9 @@ fn encode_key_json(id: u64, key: &KeyRequest) -> String {
         KeyKind::Down => out.push_str(r#""down""#),
         KeyKind::PageUp => out.push_str(r#""page_up""#),
         KeyKind::PageDown => out.push_str(r#""page_down""#),
+        KeyKind::PanelPageUp => out.push_str(r#""panel_page_up""#),
+        KeyKind::PanelPageDown => out.push_str(r#""panel_page_down""#),
+        KeyKind::Tab => out.push_str(r#""tab""#),
         KeyKind::Delete => out.push_str(r#""delete""#),
         KeyKind::Digit(n) => {
             out.push_str(r#""digit","n":"#);
@@ -580,6 +640,22 @@ mod tests {
             encode_request_json(&key(5, KeyKind::Space, true, false, false)),
             br#"{"op":"key","v":1,"id":5,"key":{"kind":"space","shift":true,"ctrl":false,"alt":false}}"#
         );
+        for (kind, name, shift) in [
+            (KeyKind::PageUp, "page_up", false),
+            (KeyKind::PageDown, "page_down", false),
+            (KeyKind::PanelPageUp, "panel_page_up", false),
+            (KeyKind::PanelPageDown, "panel_page_down", false),
+            (KeyKind::Tab, "tab", false),
+            (KeyKind::Tab, "tab", true),
+        ] {
+            let expected = format!(
+                r#"{{"op":"key","v":1,"id":6,"key":{{"kind":"{name}","shift":{shift},"ctrl":false,"alt":false}}}}"#
+            );
+            assert_eq!(
+                encode_request_json(&key(6, kind, shift, false, false)),
+                expected.as_bytes()
+            );
+        }
         assert_eq!(
             encode_request_json(&key(12, KeyKind::Digit(3), false, true, false)),
             br#"{"op":"key","v":1,"id":12,"key":{"kind":"digit","n":3,"shift":false,"ctrl":true,"alt":false}}"#
@@ -623,6 +699,13 @@ mod tests {
                 commit: None,
                 consumed: true,
                 cursor: 1,
+                page_pgup_pgdn: true,
+                page_minus_equal: true,
+                page_comma_period: false,
+                page_brackets: false,
+                page_tab: false,
+                bracket_select: true,
+                second_third_semicolon_quote: false,
                 ..Default::default()
             })
         );
@@ -652,6 +735,30 @@ mod tests {
                 message: "unsupported protocol version 99".into(),
             }
         );
+    }
+
+    #[test]
+    fn key_bindings_reject_non_boolean_values() {
+        let ambiguous = br#"{"op":"update","v":1,"id":1,"preedit":"","candidates":[],"commit":null,"consumed":false,"page_brackets":true}"#;
+        assert_eq!(parse_response(ambiguous), Err(ProtocolError::Invalid));
+        for name in [
+            "page_pgup_pgdn",
+            "page_minus_equal",
+            "page_comma_period",
+            "page_brackets",
+            "page_tab",
+            "bracket_select",
+            "second_third_semicolon_quote",
+        ] {
+            let json = format!(
+                r#"{{"op":"update","v":1,"id":1,"preedit":"","candidates":[],"commit":null,"consumed":false,"{name}":1}}"#
+            );
+            assert_eq!(
+                parse_response(json.as_bytes()),
+                Err(ProtocolError::Invalid),
+                "{name}"
+            );
+        }
     }
 
     #[test]

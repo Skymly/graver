@@ -1,9 +1,9 @@
 use std::io::{Read, Write};
 
 use graver_engine::Engine;
-use graver_ipc::{FrameDecoder, ProtocolError, decode_request, encode_response};
+use graver_ipc::{FrameDecoder, ProtocolError, encode_response};
 
-use crate::{ServiceError, dispatch};
+use crate::{ServiceError, dispatch::dispatch_frame, settings::Store};
 
 pub fn serve_stream<R: Read, W: Write>(
     engine: &mut Engine,
@@ -11,6 +11,7 @@ pub fn serve_stream<R: Read, W: Write>(
     mut writer: W,
 ) -> Result<(), ServiceError> {
     let mut decoder = FrameDecoder::new();
+    let store = Store::default();
     let mut buf = [0u8; 4096];
     loop {
         let read = reader.read(&mut buf)?;
@@ -21,8 +22,7 @@ pub fn serve_stream<R: Read, W: Write>(
             return Ok(());
         }
         for payload in decoder.push(&buf[..read])? {
-            let request = decode_request(&payload)?;
-            let response = dispatch(engine, request);
+            let response = dispatch_frame(engine, &payload, &store)?;
             writer.write_all(&encode_response(&response)?)?;
             writer.flush()?;
         }

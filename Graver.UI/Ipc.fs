@@ -49,6 +49,12 @@ module Ipc =
         use identity = WindowsIdentity.GetCurrent()
         $"Graver.{identity.User.Value}"
 
+    type FuzzyPairs =
+        { z_zh: bool; c_ch: bool; s_sh: bool
+          l_n: bool; f_h: bool; r_l: bool
+          an_ang: bool; en_eng: bool; in_ing: bool
+          ian_iang: bool; uan_uang: bool }
+
     type Settings =
         { page_size: int
           vertical: bool
@@ -58,19 +64,35 @@ module Ipc =
           fixed_first: bool
           chinese_punctuation: bool
           full_width: bool
-          auto_pair_punctuation: bool }
+          auto_pair_punctuation: bool
+          page_pgup_pgdn: bool
+          page_minus_equal: bool
+          page_comma_period: bool
+          page_brackets: bool
+          page_tab: bool
+          bracket_select: bool
+          second_third_semicolon_quote: bool
+          fuzzy: FuzzyPairs }
 
     let defaults =
         { page_size = 5; vertical = false; correct_gn = false; fuzzy_retroflex = false
           learn = false; fixed_first = false
-          chinese_punctuation = true; full_width = false; auto_pair_punctuation = false }
+          chinese_punctuation = true; full_width = false; auto_pair_punctuation = false
+          page_pgup_pgdn = true; page_minus_equal = true; page_comma_period = false
+          page_brackets = false; page_tab = false; bracket_select = true; second_third_semicolon_quote = false
+          fuzzy = { z_zh = false; c_ch = false; s_sh = false; l_n = false; f_h = false; r_l = false
+                    an_ang = false; en_eng = false; in_ing = false; ian_iang = false; uan_uang = false } }
 
     type Phrases = { Source: string; Revision: uint64; Recovered: bool }
 
     exception ServiceRejectedException of string
 
+    [<Literal>]
+    let BracketConflict = "方括号不能同时用于翻页和以词定字。"
+
     let private errorText (message: string) =
         match message.Split(':') with
+        | [| BracketConflict |] -> BracketConflict
         | [| "phrases"; "line"; "0" |] -> "短语文件过大，最多 128 KiB。"
         | [| "phrases"; "line"; line |] ->
             match Int32.TryParse(line) with
@@ -115,10 +137,20 @@ module Ipc =
             let! root = this.Exchange request
             if root.GetProperty("op").GetString() <> "settings" then raise (InvalidDataException())
             let data = root.GetProperty("settings")
-            let optionalBool (name: string) fallback =
-                match data.TryGetProperty(name) with
+            let boolOr (source: JsonElement) (name: string) fallback =
+                match source.TryGetProperty(name) with
                 | true, field -> field.GetBoolean()
                 | false, _ -> fallback
+            let optionalBool = boolOr data
+            let fuzzy =
+                match data.TryGetProperty("fuzzy") with
+                | false, _ -> defaults.fuzzy
+                | true, pairs ->
+                    let pair name = boolOr pairs name false
+                    { z_zh = pair "z_zh"; c_ch = pair "c_ch"; s_sh = pair "s_sh"
+                      l_n = pair "l_n"; f_h = pair "f_h"; r_l = pair "r_l"
+                      an_ang = pair "an_ang"; en_eng = pair "en_eng"; in_ing = pair "in_ing"
+                      ian_iang = pair "ian_iang"; uan_uang = pair "uan_uang" }
             let value =
                 { page_size = data.GetProperty("page_size").GetInt32()
                   vertical = data.GetProperty("vertical").GetBoolean()
@@ -128,7 +160,15 @@ module Ipc =
                   fixed_first = data.GetProperty("fixed_first").GetBoolean()
                   chinese_punctuation = optionalBool "chinese_punctuation" defaults.chinese_punctuation
                   full_width = optionalBool "full_width" defaults.full_width
-                  auto_pair_punctuation = optionalBool "auto_pair_punctuation" defaults.auto_pair_punctuation }
+                  auto_pair_punctuation = optionalBool "auto_pair_punctuation" defaults.auto_pair_punctuation
+                  page_pgup_pgdn = optionalBool "page_pgup_pgdn" defaults.page_pgup_pgdn
+                  page_minus_equal = optionalBool "page_minus_equal" defaults.page_minus_equal
+                  page_comma_period = optionalBool "page_comma_period" defaults.page_comma_period
+                  page_brackets = optionalBool "page_brackets" defaults.page_brackets
+                  page_tab = optionalBool "page_tab" defaults.page_tab
+                  bracket_select = optionalBool "bracket_select" defaults.bracket_select
+                  second_third_semicolon_quote = optionalBool "second_third_semicolon_quote" defaults.second_third_semicolon_quote
+                  fuzzy = fuzzy }
             if value.page_size < 3 || value.page_size > 9 then raise (InvalidDataException())
             return value, root.GetProperty("recovered").GetBoolean()
         }

@@ -1,6 +1,9 @@
 use crate::Candidate;
 use std::collections::HashSet;
 
+mod fuzzy;
+pub use fuzzy::FuzzyPairs;
+
 const BASE: &str = include_str!("../data/base.tsv");
 const INDEX: &[[u8; 4]] = include_bytes!(concat!(env!("OUT_DIR"), "/index"))
     .as_chunks::<4>()
@@ -56,29 +59,55 @@ fn lookup(key: &str) -> impl Iterator<Item = Word> {
 
 // Traverse the sorted keys as a trie. The current range shares `depth`
 // letters, so its next bytes are sorted, with NUL for an exact key first.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Prefix {
+    lo: usize,
+    hi: usize,
+    depth: usize,
+}
+
+impl Prefix {
+    const ROOT: Self = Self {
+        lo: 0,
+        hi: RECORDS,
+        depth: 0,
+    };
+
+    fn push(self, ch: u8) -> Option<Self> {
+        if !ch.is_ascii_lowercase() {
+            return None;
+        }
+        let next = |entry: &[u8; 4]| POSTINGS[offset(entry) + self.depth];
+        let lo = self.lo + INDEX[self.lo..self.hi].partition_point(|entry| next(entry) < ch);
+        if lo == self.hi || next(&INDEX[lo]) != ch {
+            return None;
+        }
+        let hi = lo + INDEX[lo..self.hi].partition_point(|entry| next(entry) <= ch);
+        Some(Self {
+            lo,
+            hi,
+            depth: self.depth + 1,
+        })
+    }
+
+    fn postings(self) -> Option<&'static [u8]> {
+        let end = offset(&INDEX[self.lo]) + self.depth;
+        (POSTINGS[end] == 0).then(|| &POSTINGS[end + 1..offset(&INDEX[self.lo + 1])])
+    }
+}
+
 // Yield ends in the original code, not in the separator-free lookup key.
 fn prefixes(input: &str) -> impl Iterator<Item = (usize, &'static [u8])> {
-    let (mut lo, mut hi) = (0, RECORDS);
-    let mut depth = 0;
+    let mut prefix = Prefix::ROOT;
     let mut bytes = input.bytes().enumerate();
     std::iter::from_fn(move || {
         for (i, ch) in bytes.by_ref() {
             if ch == b'\'' {
                 continue;
             }
-            if !ch.is_ascii_lowercase() {
-                return None;
-            }
-            let next = |entry: &[u8; 4]| POSTINGS[offset(entry) + depth];
-            lo += INDEX[lo..hi].partition_point(|entry| next(entry) < ch);
-            if lo == hi || next(&INDEX[lo]) != ch {
-                return None;
-            }
-            hi = lo + INDEX[lo..hi].partition_point(|entry| next(entry) <= ch);
-            depth += 1;
-            let end = offset(&INDEX[lo]) + depth;
-            if POSTINGS[end] == 0 {
-                return Some((i + 1, &POSTINGS[end + 1..offset(&INDEX[lo + 1])]));
+            prefix = prefix.push(ch)?;
+            if let Some(ids) = prefix.postings() {
+                return Some((i + 1, ids));
             }
         }
         None
@@ -205,7 +234,7 @@ pub(super) fn single_characters(input: &str) -> Vec<Choice> {
     Vec::new()
 }
 
-pub(super) fn choices(input: &str, correct_gn: bool, fuzzy_retroflex: bool) -> Vec<Choice> {
+pub(super) fn choices(input: &str, correct_gn: bool, fuzzy: FuzzyPairs) -> Vec<Choice> {
     let mut choices = Vec::new();
     if input.is_empty() {
         return choices;
@@ -232,8 +261,8 @@ pub(super) fn choices(input: &str, correct_gn: bool, fuzzy_retroflex: bool) -> V
     for word in exact {
         add(word.text, word.code, input.len(), true);
     }
-    // Keep all exact readings first. Limit alternatives to a single changed initial
-    // so fuzzy matching cannot grow exponentially with sentence length.
+    // Only the exact readings above may be learned, even if a fuzzy word
+    // is more frequent than every exact match.
     if correct_gn && input.contains("gn") {
         let fixed = input.replace("gn", "ng");
         for word in lookup(&fixed.replace('\'', ""))
@@ -243,21 +272,8 @@ pub(super) fn choices(input: &str, correct_gn: bool, fuzzy_retroflex: bool) -> V
             add(word.text, word.code, input.len(), false);
         }
     }
-    if fuzzy_retroflex {
-        for (i, _) in input.match_indices(['z', 'c', 's']).take(8) {
-            let mut variant = input.to_owned();
-            if input.as_bytes().get(i + 1) == Some(&b'h') {
-                variant.remove(i + 1);
-            } else {
-                variant.insert(i + 1, 'h');
-            }
-            for word in lookup(&variant.replace('\'', ""))
-                .filter(|w| boundaries_match(w.code, &variant))
-                .take(2)
-            {
-                add(word.text, word.code, input.len(), false);
-            }
-        }
+    for word in fuzzy.matches(input) {
+        add(word.text, word.code, input.len(), false);
     }
     if let Some(text) = composed.as_deref() {
         add(text, "", input.len(), false);
@@ -319,12 +335,12 @@ mod tests {
     #[test]
     fn long_words_are_usable_as_segments_and_inside_a_sentence() {
         for (code, separator) in [(READING.replace('\'', ""), ""), (READING.to_owned(), "'")] {
-            let exact = choices(&code, false, false);
+            let exact = choices(&code, false, FuzzyPairs::default());
             assert!(exact[0].exact);
             assert_eq!(exact[0].candidate.text, WORD);
 
             let input = format!("{code}{separator}nihao");
-            let result = choices(&input, false, false);
+            let result = choices(&input, false, FuzzyPairs::default());
             assert_eq!(result[0].candidate.text, format!("{WORD}你好"));
             assert_eq!(result[0].used, input.len());
             assert!(!result[0].exact);
@@ -336,7 +352,7 @@ mod tests {
             assert_eq!(part.candidate.comment, READING);
             assert!(!part.exact);
 
-            let inside = choices(&format!("nihao{code}nihao"), false, false);
+            let inside = choices(&format!("nihao{code}nihao"), false, FuzzyPairs::default());
             assert_eq!(inside[0].candidate.text, format!("你好{WORD}你好"));
         }
     }
@@ -344,7 +360,7 @@ mod tests {
     #[test]
     fn completions_and_segment_choices_respect_manual_boundaries() {
         let prefix = READING.strip_suffix('i').unwrap();
-        let result = choices(prefix, false, false);
+        let result = choices(prefix, false, FuzzyPairs::default());
         assert!(
             result.iter().any(|item| item.candidate.text == WORD
                 && item.used == prefix.len()
@@ -352,11 +368,11 @@ mod tests {
         );
         let split = prefix.replacen("xiang", "xi'ang", 1);
         assert!(
-            !choices(&split, false, false)
+            !choices(&split, false, FuzzyPairs::default())
                 .iter()
                 .any(|item| item.candidate.text == WORD)
         );
-        let result = choices("xi'an'ni", false, false);
+        let result = choices("xi'an'ni", false, FuzzyPairs::default());
         assert_eq!(result[0].candidate.text, "西安你");
         assert!(!result.iter().any(|item| item.candidate.text == "先"));
         let city = result
@@ -371,17 +387,20 @@ mod tests {
 
     #[test]
     fn long_sentence_refresh_returns_the_whole_reading_within_budget() {
-        for (code, text, repeats) in [
-            ("jintiantianqihenhaonihao", "今天天气很好你好", 5),
-            ("ni'hao", "你好", 20),
-            ("zhongguo", "中国", 64),
-            ("a", "啊", 512),
+        let off = FuzzyPairs::default();
+        for (code, text, repeats, pairs) in [
+            ("jintiantianqihenhaonihao", "今天天气很好你好", 5, off),
+            ("ni'hao", "你好", 20, off),
+            ("zhongguo", "中国", 64, off),
+            ("a", "啊", 512, off),
+            ("shangsheng", "上升", 12, fuzzy::ALL),
+            ("zhongguo", "中国", 64, fuzzy::ALL),
         ] {
             let input = code.repeat(repeats);
             let expected = text.repeat(repeats);
             let refresh = || {
                 let start = Instant::now();
-                let result = black_box(choices(black_box(&input), false, false));
+                let result = black_box(choices(black_box(&input), false, pairs));
                 let elapsed = start.elapsed();
                 assert_eq!(result[0].candidate.text, expected);
                 assert_eq!(result[0].used, input.len());
@@ -401,7 +420,10 @@ mod tests {
                 *round = samples[samples.len() * 95 / 100];
             }
             p95.sort_unstable();
-            eprintln!("{code} x {repeats}: choices P95 (5 x 31) = {p95:?}");
+            eprintln!(
+                "{code} x {repeats}, fuzzy={}: choices P95 (5 x 31) = {p95:?}",
+                pairs != off
+            );
             assert!(
                 p95[2] < Duration::from_millis(3),
                 "{code} x {repeats}: {p95:?}"

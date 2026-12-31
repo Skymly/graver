@@ -291,6 +291,19 @@ fn select_font(dc: HDC, font: HFONT) -> Option<impl Drop> {
     }
 }
 
+fn page_keys(update: &CompositionUpdate) -> (Option<KeyKind>, Option<KeyKind>) {
+    // Older peers always support physical paging but don't know panel_page_*.
+    let (previous, next) = if update.page_pgup_pgdn {
+        (KeyKind::PageUp, KeyKind::PageDown)
+    } else {
+        (KeyKind::PanelPageUp, KeyKind::PanelPageDown)
+    };
+    (
+        (update.page > 0).then_some(previous),
+        (update.page.saturating_add(1) < update.pages).then_some(next),
+    )
+}
+
 fn arrange(hwnd: HWND, update: &CompositionUpdate, dpi: u32, max_width: i32) -> Option<Layout> {
     let px = |n: i32| (n * dpi.clamp(72, 480) as i32 + 48) / 96;
     // Leave room for the preedit between the left inset and paging controls.
@@ -391,21 +404,12 @@ fn arrange(hwnd: HWND, update: &CompositionUpdate, dpi: u32, max_width: i32) -> 
             None,
         );
     }
-    if update.page > 0 {
-        header(
-            width - px(50),
-            width - px(26),
-            vec![0x2039],
-            Some(KeyKind::PageUp),
-        );
+    let (previous, next) = page_keys(update);
+    if previous.is_some() {
+        header(width - px(50), width - px(26), vec![0x2039], previous);
     }
-    if page < update.pages {
-        header(
-            width - px(26),
-            width - px(2),
-            vec![0x203a],
-            Some(KeyKind::PageDown),
-        );
+    if next.is_some() {
+        header(width - px(26), width - px(2), vec![0x203a], next);
     }
     Some(Layout {
         labels,
@@ -523,6 +527,30 @@ mod tests {
     use std::cell::Cell;
     use std::sync::mpsc::channel;
     use windows::Win32::Foundation::ERROR_CLASS_DOES_NOT_EXIST;
+
+    #[test]
+    fn panel_arrows_work_without_physical_page_keys_and_stop_at_edges() {
+        let mut update = CompositionUpdate {
+            page: 1,
+            pages: 3,
+            ..Default::default()
+        };
+        assert_eq!(
+            page_keys(&update),
+            (Some(KeyKind::PageUp), Some(KeyKind::PageDown))
+        );
+        update.page_pgup_pgdn = false;
+        let up = Some(KeyKind::PanelPageUp);
+        let down = Some(KeyKind::PanelPageDown);
+        assert_eq!(page_keys(&update), (up, down));
+        update.page = 0;
+        assert_eq!(page_keys(&update), (None, down));
+        update.page = 2;
+        assert_eq!(page_keys(&update), (up, None));
+        update.page = 0;
+        update.pages = 1;
+        assert_eq!(page_keys(&update), (None, None));
+    }
 
     #[test]
     fn class_survives_a_pending_creation_and_unregisters_on_the_last_thread() {

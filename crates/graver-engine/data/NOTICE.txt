@@ -30,3 +30,6 @@ rules. No third-party punctuation table or input method data was imported.
 
 The address triggers and mixed-case composition rules in src/pinyin.rs
 were written for Graver, without any external lexicon or network service.
+
+The independent initial and final fuzzy-pinyin pairs are Graver's own
+phonetic rules. Candidate readings still come from the licensed base above.

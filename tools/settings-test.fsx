@@ -88,8 +88,12 @@ let checkReplies () =
     let name = pipeName + ".Replies"
     let probe = Ipc.Client(name)
     let legacy = replyOnce name 0 """{"v":1,"id":1,"op":"settings","recovered":false,"settings":{"page_size":3,"vertical":true,"correct_gn":true,"fuzzy_retroflex":true,"learn":false,"fixed_first":false}}"""
-    check (run (probe.Read()) = (expected, false)) "legacy settings did not inherit punctuation defaults"
+    check (run (probe.Read()) = (expected, false)) "legacy settings did not inherit defaults"
     run legacy
+    let partial = replyOnce name 0 """{"v":1,"id":1,"op":"settings","recovered":false,"settings":{"page_size":3,"vertical":true,"correct_gn":true,"fuzzy_retroflex":true,"learn":false,"fixed_first":false,"page_tab":true,"fuzzy":{"l_n":true}}}"""
+    let mixed = { expected with page_tab = true; fuzzy = { expected.fuzzy with l_n = true } }
+    check (run (probe.Read()) = (mixed, false)) "partial fuzzy settings lost legacy or independent flags"
+    run partial
     let bad = MainWindowViewModel(probe, fun () -> Task.FromResult(()))
     let respond json command =
         let server = replyOnce name 0 json
@@ -103,6 +107,8 @@ let checkReplies () =
     printfn "Regression GRV-016: malformed phrases passed"
     respond """{"v":1,"id":1,"op":"error","message":"phrases:line:7"}""" bad.Phrases.LoadCommand
     check (bad.Phrases.Status.StartsWith("第 7 行")) "lost localized service rejection"
+    respond """{"v":1,"id":1,"op":"error","message":"方括号不能同时用于翻页和以词定字。:untrusted"}""" bad.LoadCommand
+    check (bad.Status = "服务拒绝了请求，请检查配置和写入权限。") "displayed an unknown service error"
     printfn "Regression GRV-016: localized rejection passed"
 
 let digit (n: int) = JsonSerializer.Serialize({| kind = "digit"; n = n |})
@@ -184,15 +190,172 @@ let saveSettings settings =
     execute vm.SaveCommand
     check (vm.Ready && not vm.CanSave && run (client.Read()) = (settings, false)) $"settings not applied: {settings}"
 
+let candidateIndex (update: JsonElement) word =
+    update.GetProperty("candidates").EnumerateArray()
+    |> Seq.tryFindIndex (fun item -> item.GetProperty("text").GetString() = word)
+
 let verify (replay: string -> JsonElement) (settings: Ipc.Settings) =
     let response = replay "shi"
     check (response.GetProperty("candidates").GetArrayLength() = settings.page_size) "candidate count"
     check (response.GetProperty("vertical").GetBoolean() = settings.vertical) "orientation"
-    let contains code word =
-        (replay code).GetProperty("candidates").EnumerateArray()
-        |> Seq.exists (fun item -> item.GetProperty("text").GetString() = word)
+    let contains code word = (candidateIndex (replay code) word).IsSome
     check (contains "gognping" "公平" = settings.correct_gn) "correction"
-    check (contains "zongguo" "中国" = settings.fuzzy_retroflex) "retroflex"
+    check (contains "zongguo" "中国" = (settings.fuzzy_retroflex || settings.fuzzy.z_zh)) "retroflex"
+
+let shiftTab = """{"kind":"tab","shift":true}"""
+
+let verifyPaging replay press previous next =
+    let page number (update: JsonElement) =
+        check (update.GetProperty("consumed").GetBoolean() && update.GetProperty("commit").ValueKind = JsonValueKind.Null &&
+               update.GetProperty("preedit").GetString() = "shi" && update.GetProperty("page").GetInt32() = number)
+              $"expected page {number} with {previous} / {next}: {update}"
+    replay "shi" |> page 0
+    press next |> page 1
+    press previous |> page 0
+
+let verifyDefaultKeys replay press =
+    verifyPaging replay press (key "page_up") (key "page_down")
+    verifyPaging replay press (printable '-') (printable '=')
+    press (key "tab") |> passed
+    press shiftTab |> passed
+    let highlighted = press (printable ';')
+    check (highlighted.GetProperty("selected").GetInt32() = 1 && highlighted.GetProperty("commit").ValueKind = JsonValueKind.Null) "semicolon did not highlight"
+    check ((replay "ni'hao").GetProperty("preedit").GetString() = "ni'hao") "apostrophe did not separate syllables"
+    replay "nihao," |> committed "你好，" 0
+    replay "nihao." |> committed "你好。" 0
+    replay "nihao[" |> committed "你" 0
+    replay "nihao]" |> committed "好" 0
+
+let alternateKeys =
+    { Ipc.defaults with page_pgup_pgdn = false; page_minus_equal = false; page_comma_period = true
+                        page_brackets = true; page_tab = true; bracket_select = false; second_third_semicolon_quote = true }
+
+let checkKeySettings replay press =
+    execute vm.LoadCommand
+    verifyDefaultKeys replay press
+    replay "shi" |> ignore
+    run (client.Save { Ipc.defaults with page_comma_period = true }) |> ignore
+    press (printable '.') |> committed "是。" 0
+    // Do not reset: the commit itself must pick up the new bindings.
+    for ch in "shi" do press (printable ch) |> ignore
+    let next = press (printable '.')
+    check (next.GetProperty("page").GetInt32() = 1 && next.GetProperty("commit").ValueKind = JsonValueKind.Null) "stale bindings after commit"
+    run (client.Reset()) |> ignore
+    let conflict = "方括号不能同时用于翻页和以词定字。"
+    vm.PageBrackets <- true
+    check (vm.Status = conflict && not vm.CanSave && not (vm.SaveCommand.CanExecute(null))) "bracket conflict allowed saving"
+    try
+        run (client.Save { Ipc.defaults with page_brackets = true }) |> ignore
+        failwith "service accepted conflicting brackets"
+    with Ipc.ServiceRejectedException message -> check (message = conflict) "wrong bracket conflict message"
+    check (run (client.Read()) = (Ipc.defaults, false)) "conflict changed persisted settings"
+    vm.BracketSelect <- false
+    check (vm.CanSave && vm.SaveCommand.CanExecute(null) && vm.Status <> conflict) "bracket conflict not cleared"
+    vm.PageBrackets <- false
+    saveSettings { Ipc.defaults with bracket_select = false }
+    replay "nihao[" |> committed "你好【" 0
+    replay "nihao]" |> committed "你好】" 0
+    vm.PagePgUpPgDn <- false
+    vm.PageMinusEqual <- false
+    vm.PageCommaPeriod <- true
+    vm.PageBrackets <- true
+    vm.PageTab <- true
+    vm.SecondThirdSemicolonQuote <- true
+    saveSettings alternateKeys
+    verifyPaging replay press (printable ',') (printable '.')
+    verifyPaging replay press (printable '[') (printable ']')
+    verifyPaging replay press shiftTab (key "tab")
+    press (key "page_up") |> passed
+    press (key "page_down") |> passed
+    press """{"kind":"tab","ctrl":true}""" |> passed
+    press """{"kind":"char","ch":".","alt":true}""" |> passed
+    press """{"kind":"char","ch":";","ctrl":true}""" |> passed
+    press """{"kind":"char","ch":"'","alt":true}""" |> passed
+    press (key "space") |> committed "是" 0
+    replay "nihao-" |> committed "你好-" 0
+    replay "nihao=" |> committed "你好=" 0
+    for ch, index in [';', 1; '\'', 2] do
+        replay "shi" |> ignore
+        let page = press (key "tab")
+        let text = page.GetProperty("candidates").[index].GetProperty("text").GetString()
+        press (printable ch) |> committed text 0
+    let short = replay "iPhone"
+    check (short.GetProperty("candidates").GetArrayLength() = 1) "expected a one-item page"
+    for ch in ";'" do
+        let held = press (printable ch)
+        check (held.GetProperty("consumed").GetBoolean() && held.GetProperty("commit").ValueKind = JsonValueKind.Null &&
+               held.GetProperty("preedit").GetString() = "iPhone" && held.GetProperty("selected").GetInt32() = 0)
+              $"short page changed on {ch}: {held}"
+    press (key "space") |> committed "iPhone" 0
+
+let fuzzyCases =
+    let off = Ipc.defaults.fuzzy
+    [ "zongguo", "中国", { off with z_zh = true }, (fun value -> vm.FuzzyZZh <- value)
+      "cenggong", "成功", { off with c_ch = true }, (fun value -> vm.FuzzyCCh <- value)
+      "surufa", "输入法", { off with s_sh = true }, (fun value -> vm.FuzzySSh <- value)
+      "niangge", "两个", { off with l_n = true }, (fun value -> vm.FuzzyLN <- value)
+      "hazhan", "发展", { off with f_h = true }, (fun value -> vm.FuzzyFH <- value)
+      "liben", "日本", { off with r_l = true }, (fun value -> vm.FuzzyRL <- value)
+      "fanfa", "方法", { off with an_ang = true }, (fun value -> vm.FuzzyAnAng <- value)
+      "penyou", "朋友", { off with en_eng = true }, (fun value -> vm.FuzzyEnEng <- value)
+      "minbai", "明白", { off with in_ing = true }, (fun value -> vm.FuzzyInIng <- value)
+      "xiangzai", "现在", { off with ian_iang = true }, (fun value -> vm.FuzzyIanIang <- value)
+      "guanzhou", "广州", { off with uan_uang = true }, (fun value -> vm.FuzzyUanUang <- value) ]
+
+let allGroups =
+    { alternateKeys with page_size = 9; learn = true
+                         fuzzy = { z_zh = true; c_ch = true; s_sh = true; l_n = true; f_h = true; r_l = true
+                                   an_ang = true; en_eng = true; in_ing = true; ian_iang = true; uan_uang = true } }
+
+let verifyGroups replay enabled =
+    for code, word, _, _ in fuzzyCases do
+        check ((candidateIndex (replay code) word).IsSome = enabled) $"{code} -> {word}, expected fuzzy={enabled}"
+
+let checkFuzzySettings replay press =
+    let legacy = { alternateKeys with fuzzy_retroflex = true; fuzzy = { Ipc.defaults.fuzzy with l_n = true } }
+    run (client.Save legacy) |> ignore
+    execute vm.LoadCommand
+    check (vm.FuzzyZZh && vm.FuzzyCCh && vm.FuzzySSh && vm.FuzzyLN && not vm.CanSave) "missing effective legacy groups"
+    for code, word in ["zongguo", "中国"; "cenggong", "成功"; "surufa", "输入法"; "niangge", "两个"] do
+        check ((candidateIndex (replay code) word).IsSome) $"legacy and independent groups did not combine: {code}"
+    vm.FuzzyZZh <- false
+    saveSettings { alternateKeys with fuzzy = { legacy.fuzzy with c_ch = true; s_sh = true } }
+    check ((candidateIndex (replay "zongguo") "中国").IsNone && vm.FuzzyCCh && vm.FuzzySSh && vm.FuzzyLN) "legacy flag locked single-group edits"
+    vm.FuzzyCCh <- false
+    vm.FuzzySSh <- false
+    vm.FuzzyLN <- false
+    vm.SizeIndex <- 6
+    vm.Learn <- true
+    let baseline = { alternateKeys with page_size = 9; learn = true }
+    saveSettings baseline
+    verifyGroups replay false
+    for code, word, group, toggle in fuzzyCases do
+        toggle true
+        saveSettings { baseline with fuzzy = group }
+        let page = replay code
+        let index = candidateIndex page word |> Option.defaultWith (fun () -> failwith $"missing {word} for {code}: {page}")
+        if code = "fanfa" then
+            check (candidateIndex page "犯法" |> Option.exists (fun exact -> exact < index)) "fuzzy candidate displaced an exact match"
+        press (digit (index + 1)) |> committed word 0
+        check (run (client.LearningCount()) = 0) $"learned fuzzy candidate {word}"
+        toggle false
+    for _, _, _, toggle in fuzzyCases do toggle true
+    saveSettings allGroups
+    for _, _, _, toggle in fuzzyCases do toggle false
+    vm.PageTab <- false
+
+let checkRestoredGroups replay press =
+    execute vm.LoadCommand
+    check (vm.Ready && not vm.CanSave && run (client.Read()) = (allGroups, false)) "key or fuzzy settings lost on restart"
+    check (vm.PageTab && vm.FuzzyZZh && vm.FuzzyCCh && vm.FuzzySSh && vm.FuzzyLN && vm.FuzzyFH && vm.FuzzyRL &&
+           vm.FuzzyAnAng && vm.FuzzyEnEng && vm.FuzzyInIng && vm.FuzzyIanIang && vm.FuzzyUanUang) "group reload"
+    verifyPaging replay press shiftTab (key "tab")
+    verifyGroups replay true
+    execute vm.ResetCommand
+    check (vm.Ready && not vm.CanSave && run (client.Read()) = (Ipc.defaults, false)) "key or fuzzy defaults not restored"
+    verifyDefaultKeys replay press
+    verifyGroups replay false
+    printfn "Paging, shortcut safety, bracket conflict and 11 fuzzy groups passed"
 
 try
     checkPipeOwner()
@@ -278,11 +441,15 @@ try
         check (loaded.Source = phrase) "restart or settings reset changed phrases"
         check ((replay "grv").GetProperty("candidates").[0].GetProperty("text").GetString() = "刻字，Graver") "phrase lost after restart"
         run (client.SavePhrases(loaded.Revision, "")) |> ignore)
+    withService (fun replay press ->
+        check (run (client.Read()) = (Ipc.defaults, false)) "reset settings lost on restart"
+        checkKeySettings replay press
+        checkFuzzySettings replay press)
     let learning = { Ipc.defaults with learn = true }
     let winner (replay: string -> JsonElement) =
         (replay "shi").GetProperty("candidates").[0].GetProperty("text").GetString()
     withService (fun replay press ->
-        check (run (client.Read()) = (Ipc.defaults, false)) "reset settings lost on restart"
+        checkRestoredGroups replay press
         verify replay Ipc.defaults
         check ((run (client.ReadPhrases())).Source = "") "deleted phrase reappeared"
         run (client.Save learning) |> ignore
