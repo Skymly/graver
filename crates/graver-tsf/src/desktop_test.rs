@@ -359,6 +359,14 @@ fn check_input(thread: &ITfThreadMgr, activate: &dyn Fn(), system_routing: bool)
                     .unwrap()
                     .as_bool()
             );
+            // Do not pump the Enter reply between the language switch and X.
+            press(b'N');
+            assert!(shift_release(sink, &context, false));
+            send(b'X');
+            pump(300);
+            assert_eq!(content(edit), format!("{first}你好中国你痪nx"));
+            assert!(!IsWindowVisible(panel).as_bool());
+            assert!(shift_release(sink, &context, false));
             let password = CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
                 w!("RICHEDIT50W"),
@@ -397,7 +405,7 @@ fn check_input(thread: &ITfThreadMgr, activate: &dyn Fn(), system_routing: bool)
             );
             pump(100);
             assert!(content(password).is_empty());
-            assert_eq!(content(edit), format!("{first}你好中国你痪"));
+            assert_eq!(content(edit), format!("{first}你好中国你痪nx"));
         }
     });
 }

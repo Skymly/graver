@@ -125,6 +125,18 @@ impl Session {
         }
     }
 
+    pub(super) fn reset(&mut self) -> Result<(), ClientError> {
+        let id = self.allocate_id();
+        match self.roundtrip(ClientRequest::Reset { id })? {
+            ClientResponse::Update(update)
+                if update.preedit.is_empty() && update.commit.is_none() =>
+            {
+                Ok(())
+            }
+            _ => Err(ClientError::Protocol(ProtocolError::Invalid)),
+        }
+    }
+
     pub fn key(&mut self, key: KeyRequest) -> Result<CompositionUpdate, ClientError> {
         let id = self.allocate_id();
         match self.roundtrip(ClientRequest::Key { id, key })? {

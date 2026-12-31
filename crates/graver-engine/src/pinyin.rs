@@ -128,6 +128,12 @@ impl Pinyin {
                         }
                     }
                     _ if self.code.is_empty() => consumed = false,
+                    // At the start of an existing code this cannot be a separator.
+                    // Match the literal fallback TSF uses for an accepted key.
+                    KeyKind::Char('\'') => {
+                        commit = Some(format!("{}{}'", self.confirmed(), self.code));
+                        self.reset();
+                    }
                     KeyKind::Escape => self.reset(),
                     KeyKind::Char(ch @ ('[' | ']')) => {
                         if let Some(choice) = self.choices.get(self.active) {

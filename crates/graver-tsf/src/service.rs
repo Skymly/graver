@@ -12,10 +12,10 @@ use windows::{
         Foundation::{E_FAIL, E_INVALIDARG, LPARAM, RECT, WPARAM},
         UI::{
             Input::KeyboardAndMouse::{
-                GetKeyState, VK_BACK, VK_CAPITAL, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE,
-                VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_OEM_1, VK_OEM_4, VK_OEM_6, VK_OEM_7,
-                VK_OEM_MINUS, VK_OEM_PLUS, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_RWIN, VK_SHIFT,
-                VK_SPACE, VK_UP,
+                GetKeyState, GetKeyboardState, ToUnicode, VK_BACK, VK_CAPITAL, VK_CONTROL,
+                VK_DELETE, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_OEM_1,
+                VK_OEM_4, VK_OEM_6, VK_OEM_7, VK_OEM_MINUS, VK_OEM_PLUS, VK_PRIOR, VK_RETURN,
+                VK_RIGHT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_UP,
             },
             TextServices::{
                 ITfComposition, ITfCompositionSink, ITfCompositionSink_Impl, ITfContext,
@@ -40,7 +40,16 @@ use crate::{
     decision::{KeyDecision, KeyModifiers, PreviewKey, preview_eaten},
     panel::Panel,
     protocol::{CompositionUpdate, KeyKind, KeyRequest, PIPE_NAME},
+    scope::Scope,
 };
+
+#[derive(Default, Debug, PartialEq, Eq)]
+enum Language {
+    #[default]
+    Chinese,
+    Finishing(String),
+    English,
+}
 
 #[derive(Default)]
 struct Shared {
@@ -60,7 +69,7 @@ struct Shared {
     active: Cell<bool>,
     editing: Cell<bool>,
     visible: RefCell<String>,
-    english: Cell<bool>,
+    language: RefCell<Language>,
     shift: Cell<bool>,
 }
 
@@ -118,6 +127,9 @@ impl Shared {
     }
 
     fn reset(&self) {
+        if self.finishing() {
+            self.language.replace(Language::Chinese);
+        }
         self.epoch.set(self.epoch.get().wrapping_add(1));
         self.active.set(false);
         self.editing.set(false);
@@ -161,6 +173,66 @@ impl Shared {
         }
         self.queue.borrow_mut().push_back(key);
         self.pump()
+    }
+
+    fn accepts(&self, scope: Scope) -> bool {
+        match scope {
+            Scope::Allowed => true,
+            Scope::Unavailable => false,
+            Scope::Blocked => {
+                self.shift.set(false);
+                self.cancel();
+                false
+            }
+        }
+    }
+
+    fn finishing(&self) -> bool {
+        matches!(*self.language.borrow(), Language::Finishing(_))
+    }
+
+    fn toggle_language(&self) -> bool {
+        if self.finishing() {
+            return false;
+        }
+        if self.active.get()
+            && !self.enqueue(map_virtual_key(VK_RETURN.0.into(), false, false, false))
+        {
+            return false;
+        }
+        let mut language = self.language.borrow_mut();
+        *language = if self.pending.get().is_some() || self.editing.get() {
+            Language::Finishing(String::new())
+        } else if *language == Language::English {
+            Language::Chinese
+        } else {
+            Language::English
+        };
+        true
+    }
+
+    fn defer_literal(&self, text: &str) -> bool {
+        let mut language = self.language.borrow_mut();
+        let Language::Finishing(tail) = &mut *language else {
+            return false;
+        };
+        if tail.len() + text.len() > 512 {
+            return false;
+        }
+        tail.push_str(text);
+        true
+    }
+
+    // Invoked only after the host has closed the old composition range. The
+    // buffered English text goes into a separate insertion, never through IPC.
+    fn after_commit(&self) -> Option<String> {
+        if !self.queue.borrow().is_empty() || !self.finishing() {
+            return None;
+        }
+        let Language::Finishing(tail) = self.language.replace(Language::English) else {
+            return None;
+        };
+        Some(tail)
     }
 
     fn notify(self: &Rc<Self>, sink: &ITfCompositionSink, click: Option<KeyKind>) {
@@ -209,7 +281,10 @@ impl Shared {
                 Some(KeyKind::Digit(n)) => Some(n.to_string()),
                 _ => None,
             };
-            if self.idle.borrow().is_some() && literal.is_none() {
+            if self.idle.borrow().is_some()
+                && literal.is_none()
+                && !(self.finishing() && self.queue.borrow().is_empty())
+            {
                 // A repeated editing key can be queued before the preceding
                 // backspace reply tells the apartment that the code is empty.
                 if self.queue.borrow().is_empty() && update.preedit.is_empty() {
@@ -321,13 +396,23 @@ impl TextService_Impl {
                 .is_some_and(|at| at.elapsed() < Duration::from_millis(500))
     }
 
-    fn wants(&self, context: Option<&ITfContext>, key: &KeyRequest, lparam: LPARAM) -> bool {
-        if key.ctrl
-            || key.alt
-            || key.shift
-            || self.shared.english.get()
-            || key_down(VK_LWIN.0)
-            || key_down(VK_RWIN.0)
+    fn wants(
+        &self,
+        context: Option<&ITfContext>,
+        key: &KeyRequest,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> bool {
+        if key.ctrl || key.alt || key_down(VK_LWIN.0) || key_down(VK_RWIN.0) {
+            return false;
+        }
+        if self.shared.finishing() {
+            return self.ready_for_input(context)
+                && self.shared.finishing()
+                && printable(wparam, lparam).is_some();
+        }
+        if key.shift
+            || *self.shared.language.borrow() == Language::English
             || unsafe { GetKeyState(i32::from(VK_CAPITAL.0)) } & 1 != 0
             || !self.ready_for_input(context)
         {
@@ -347,6 +432,7 @@ impl TextService_Impl {
 
     fn can_toggle_language(&self, context: Option<&ITfContext>) -> bool {
         self.shared.shift.get()
+            && !self.shared.finishing()
             && !key_down(VK_CONTROL.0)
             && !key_down(VK_MENU.0)
             && !key_down(VK_LWIN.0)
@@ -502,7 +588,7 @@ impl ITfTextInputProcessor_Impl for TextService_Impl {
             }
             self.shared.cancel();
             self.shared.panel.take();
-            self.shared.english.set(false);
+            self.shared.language.replace(Language::Chinese);
             self.shared.shift.set(false);
             Ok(())
         })
@@ -556,7 +642,7 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
                         && self.ready_for_input(pic.as_ref()),
                 );
             }
-            Ok(self.wants(pic.as_ref(), &key, lparam).into())
+            Ok(self.wants(pic.as_ref(), &key, wparam, lparam).into())
         })
     }
 
@@ -579,19 +665,31 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
     ) -> windows_core::Result<BOOL> {
         crate::com(|| {
             let key = current_key(wparam.0 as u32);
-            if !self.wants(pic.as_ref(), &key, lparam) {
+            if !self.wants(pic.as_ref(), &key, wparam, lparam) {
                 return Ok(false.into());
             }
             if self.guard_backspace(&key, lparam) {
                 return Ok(true.into());
             }
-            if !pic.as_ref().is_some_and(|context| {
-                crate::scope::permits_input(context, self.shared.client_id.get())
-            }) {
-                self.lose_focus();
+            let Some(context) = pic.as_ref() else {
+                return Ok(false.into());
+            };
+            let epoch = self.shared.epoch.get();
+            let scope = crate::scope::check(context, self.shared.client_id.get());
+            // RequestEditSession can reenter the apartment and change focus or
+            // finish the language switch before this dispatch resumes.
+            if epoch != self.shared.epoch.get() || !self.shared.accepts(scope) {
                 return Ok(false.into());
             }
-            self.shared.context.replace(pic.as_ref().cloned());
+            if self.shared.finishing() {
+                return Ok(printable(wparam, lparam)
+                    .is_some_and(|s| self.shared.defer_literal(&s))
+                    .into());
+            }
+            if *self.shared.language.borrow() == Language::English {
+                return Ok(false.into());
+            }
+            self.shared.context.replace(Some(context.clone()));
             let eaten = self.shared.enqueue(key);
             if !eaten {
                 self.lose_focus();
@@ -614,23 +712,16 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
             self.shared.shift.set(false);
             if !toggle
                 || !pic.as_ref().is_some_and(|context| {
-                    crate::scope::permits_input(context, self.shared.client_id.get())
+                    self.shared
+                        .accepts(crate::scope::check(context, self.shared.client_id.get()))
                 })
             {
                 return Ok(false.into());
             }
-            if self.shared.active.get()
-                && !self.shared.enqueue(KeyRequest {
-                    kind: KeyKind::Enter,
-                    shift: false,
-                    ctrl: false,
-                    alt: false,
-                })
-            {
+            if !self.shared.toggle_language() {
                 self.lose_focus();
                 return Ok(false.into());
             }
-            self.shared.english.set(!self.shared.english.get());
             Ok(true.into())
         })
     }
@@ -679,7 +770,7 @@ impl ITfEditSession_Impl for ApplyEdit_Impl {
             if self.epoch != self.shared.epoch.get() {
                 return Ok(());
             }
-            let result = match &self.decision {
+            let mut result = match &self.decision {
                 KeyDecision::ReturnToHost => Ok(()),
                 KeyDecision::UpdatePreedit(text) if text.is_empty() => {
                     finish(ec, &self.context, &self.shared, "")
@@ -689,6 +780,14 @@ impl ITfEditSession_Impl for ApplyEdit_Impl {
                 }
                 KeyDecision::CommitAndEnd(text) => finish(ec, &self.context, &self.shared, text),
             };
+            if result.is_ok()
+                && self.epoch == self.shared.epoch.get()
+                && self.update.preedit.is_empty()
+                && let Some(tail) = self.shared.after_commit()
+                && !tail.is_empty()
+            {
+                result = finish(ec, &self.context, &self.shared, &tail);
+            }
             if self.epoch == self.shared.epoch.get() {
                 self.shared.editing.set(false);
                 self.shared.visible.replace(self.update.preedit.clone());
@@ -848,6 +947,24 @@ fn current_key(vk: u32) -> KeyRequest {
     )
 }
 
+fn printable(wparam: WPARAM, lparam: LPARAM) -> Option<String> {
+    let mut state = [0; 256];
+    let mut text = [0; 8];
+    // Bit 2 prevents preview from changing the keyboard's dead-key state.
+    let count = unsafe {
+        GetKeyboardState(&mut state).ok()?;
+        ToUnicode(
+            wparam.0 as u32,
+            (lparam.0 as u32 >> 16) & 0xff,
+            Some(&state),
+            &mut text,
+            4,
+        )
+    };
+    let value = String::from_utf16(text.get(..usize::try_from(count).ok()?)?).ok()?;
+    (!value.is_empty() && !value.chars().any(char::is_control)).then_some(value)
+}
+
 fn key_down(vk: u16) -> bool {
     // SAFETY: GetKeyState only reads the calling thread's keyboard state.
     let state = unsafe { GetKeyState(i32::from(vk)) };
@@ -895,6 +1012,91 @@ mod tests {
         },
     };
     use windows::core::PCWSTR;
+
+    #[test]
+    fn unavailable_scope_preserves_composition_but_blocked_discards_it() {
+        let shared = Shared::default();
+        shared.visible.replace("ni".into());
+        shared.active.set(true);
+        assert!(!shared.accepts(Scope::Unavailable));
+        assert!(shared.active.get());
+        assert_eq!(*shared.visible.borrow(), "ni");
+        assert!(shared.accepts(Scope::Allowed));
+        assert!(!shared.accepts(Scope::Blocked));
+        assert!(!shared.active.get());
+        assert!(shared.visible.borrow().is_empty());
+    }
+
+    #[test]
+    fn shift_defers_literals_until_the_enter_edit_not_the_preceding_reply() {
+        let shared = Shared::default();
+        shared.active.set(true);
+        shared
+            .pending
+            .set(Some(map_virtual_key(0x41, false, false, false)));
+        assert!(shared.toggle_language());
+        assert!(shared.finishing());
+        assert!(shared.defer_literal("X"));
+        assert_eq!(shared.after_commit(), None);
+        assert_eq!(
+            shared.queue.borrow_mut().pop_front().unwrap().kind,
+            KeyKind::Enter
+        );
+        shared.pending.set(None);
+        shared.editing.set(true);
+        assert!(shared.defer_literal("yz"));
+        assert_eq!(shared.after_commit().as_deref(), Some("Xyz"));
+        assert_eq!(shared.after_commit(), None);
+        assert_eq!(*shared.language.borrow(), Language::English);
+        assert!(!shared.defer_literal("!"));
+    }
+
+    #[test]
+    fn shift_while_an_edit_is_in_flight_is_cancelled_on_focus_loss() {
+        let shared = Shared::default();
+        shared.editing.set(true);
+        assert!(shared.toggle_language());
+        assert!(shared.defer_literal("old"));
+        shared.cancel();
+        assert_eq!(shared.after_commit(), None);
+        assert_eq!(*shared.language.borrow(), Language::Chinese);
+        assert!(shared.toggle_language());
+        assert_eq!(*shared.language.borrow(), Language::English);
+        assert!(shared.toggle_language());
+        assert_eq!(*shared.language.borrow(), Language::Chinese);
+    }
+
+    #[test]
+    fn rejected_printable_resets_remote_preedit_before_the_next_key() {
+        let name = unique_pipe_name("Reset");
+        let ready = AtomicBool::new(false);
+        let seen = Mutex::new(Vec::new());
+        let replies = [
+            br#"{"op":"update","v":1,"id":1,"preedit":"a","candidates":[],"commit":null,"consumed":false}"#.as_slice(),
+            br#"{"op":"update","v":1,"id":2,"preedit":"","candidates":[],"commit":null,"consumed":false}"#,
+            br#"{"op":"update","v":1,"id":3,"preedit":"i","candidates":[],"commit":null,"consumed":true}"#,
+        ].map(|json| crate::protocol::encode_frame(json).unwrap());
+        thread::scope(|scope| {
+            let server = scope.spawn(|| stub_script(&name, &ready, &seen, &replies));
+            wait_ready(&server, &ready);
+            let mut connection = Connection::new(&name);
+            connection.activate_session();
+            assert_eq!(
+                connection.handle_key(map_virtual_key(VK_OEM_7.0.into(), false, false, false)),
+                KeyDecision::ReturnToHost
+            );
+            assert_eq!(
+                connection.handle_key(map_virtual_key(0x49, false, false, false)),
+                KeyDecision::UpdatePreedit("i".into())
+            );
+            connection.end_session();
+            server.join().unwrap();
+        });
+        let requests = String::from_utf8(seen.into_inner().unwrap()).unwrap();
+        assert!(
+            requests.find("\"op\":\"reset\"").unwrap() < requests.find("\"ch\":\"i\"").unwrap()
+        );
+    }
 
     #[test]
     fn reentrant_com_borrow_failure_returns_an_hresult() {
@@ -1152,6 +1354,7 @@ mod tests {
             seen.lock().unwrap().extend_from_slice(&buf[..n]);
             blocking_write(&pipe, reply);
         }
+        let _ = blocking_read(&pipe, &mut buf);
     }
 
     fn create_stub(name: &str) -> std::os::windows::io::OwnedHandle {

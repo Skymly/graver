@@ -18,7 +18,8 @@ use windows::{
 };
 
 use crate::{
-    CompositionUpdate, KeyDecision, KeyModifiers, KeyRequest, Session, decide_key, panel::READY,
+    CompositionUpdate, KeyDecision, KeyKind, KeyModifiers, KeyRequest, Session, decide_key,
+    panel::READY,
 };
 
 pub(super) struct Connection {
@@ -61,6 +62,22 @@ impl Connection {
             return KeyDecision::ReturnToHost;
         };
         match session.key(key) {
+            Ok(update)
+                if !update.consumed
+                    && !update.preedit.is_empty()
+                    && matches!(
+                        key.kind,
+                        KeyKind::Char(_) | KeyKind::Space | KeyKind::Digit(_)
+                    ) =>
+            {
+                // The apartment will commit a literal for this already accepted key.
+                // Never send the next queued key against the old preedit.
+                if session.reset().is_err() {
+                    self.end_session();
+                }
+                self.update = CompositionUpdate::default();
+                KeyDecision::ReturnToHost
+            }
             Ok(update) => {
                 self.update = update;
                 decide_key(
