@@ -6,9 +6,14 @@ module Ipc =
     open System.Buffers.Binary
     open System.IO
     open System.IO.Pipes
+    open System.Security.Principal
     open System.Text
     open System.Text.Json
     open System.Threading
+
+    let pipeName () =
+        use identity = WindowsIdentity.GetCurrent()
+        $"Graver.{identity.User.Value}"
 
     type Settings =
         { page_size: int
@@ -40,7 +45,8 @@ module Ipc =
             use timeout = new CancellationTokenSource(1800)
             let token = timeout.Token
             use pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut,
-                                                 PipeOptions.Asynchronous ||| PipeOptions.CurrentUserOnly)
+                                                 PipeOptions.Asynchronous ||| PipeOptions.CurrentUserOnly,
+                                                 TokenImpersonationLevel.Anonymous)
             do! pipe.ConnectAsync(1000, token)
             let payload = Encoding.UTF8.GetBytes(request)
             if payload.Length = 0 || payload.Length > 1048576 then raise (InvalidDataException())

@@ -1,7 +1,8 @@
 //! Process boundary between the in-process text service and `graver-service`.
 //!
 //! Frames are a little-endian `u32` byte length followed by UTF-8 JSON.
-//! [`PIPE_NAME`] is the Win32 path. .NET NamedPipeClientStream uses [`PIPE_NAME_SHORT`].
+//! [`PIPE_NAME`] and [`PIPE_NAME_SHORT`] are the Win32 and .NET prefixes.
+//! Append `.<user SID>` for production, then `.Test.<id>` for isolated tests.
 //!
 
 use serde::{Deserialize, Serialize};

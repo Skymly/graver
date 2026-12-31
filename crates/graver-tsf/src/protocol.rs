@@ -8,6 +8,7 @@
 use std::fmt::Write as _;
 
 pub const PROTOCOL_VERSION: u32 = 1;
+/// Default prefix. Session::connect appends the current process user's SID.
 pub const PIPE_NAME: &str = r"\\.\pipe\Graver";
 pub const MAX_FRAME_LEN: usize = 1024 * 1024;
 

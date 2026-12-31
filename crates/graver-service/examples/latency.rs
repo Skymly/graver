@@ -33,7 +33,7 @@ fn main() {
         .parent()
         .unwrap()
         .join("graver-service.exe");
-    let pipe = format!(r"\\.\pipe\Graver.Test.{id}");
+    let pipe = format!("{}.Test.{id}", graver_service::user_pipe_name().unwrap());
     let start = Instant::now();
     let mut child = Service(
         Command::new(exe)

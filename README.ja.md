@@ -18,7 +18,7 @@
 | `crates/graver-tsf` | ホストが読み込む TSF DLL（未登録） |
 | `Graver.UI` | 設定ウィンドウ |
 
-テキストサービスの CLSID は `crates/graver-tsf` に固定されています。登録完了前は変更しないでください。パイプ名は `\\.\pipe\Graver` です。
+テキストサービスの CLSID は `crates/graver-tsf` に固定されています。登録完了前は変更しないでください。ユーザー別のパイプ名は `\\.\pipe\Graver.<SID>` です。テスト時は `.Test.<id>` を追加します。
 
 ## ビルド
 

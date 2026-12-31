@@ -9,7 +9,7 @@ open Graver.UI
 type MainWindowViewModel() as this =
     inherit ViewModelBase()
 
-    let client = Ipc.Client("Graver")
+    let client = Ipc.Client(Ipc.pipeName())
     let phrases = PhrasesViewModel(client)
     let mutable settings = Ipc.defaults
     let mutable saved = None

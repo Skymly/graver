@@ -18,7 +18,7 @@
 | `crates/graver-tsf` | 供宿主加载的 TSF DLL，目前未注册 |
 | `Graver.UI` | 设置窗口 |
 
-文本服务的 CLSID 固定在 `crates/graver-tsf`。注册完成之前不要改它。管道名是 `\\.\pipe\Graver`。
+文本服务的 CLSID 固定在 `crates/graver-tsf`。注册完成之前不要改它。每个用户的管道名为 `\\.\pipe\Graver.<SID>`，测试实例追加 `.Test.<id>`。
 
 ## 构建
 

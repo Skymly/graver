@@ -18,7 +18,7 @@ let wait (work: Threading.Tasks.ValueTask) = work.AsTask().GetAwaiter().GetResul
 let expected = { Ipc.defaults with page_size = 3; vertical = true; correct_gn = true; fuzzy_retroflex = true }
 let phrase = "grv=1,刻字，Graver"
 let id = Environment.ProcessId
-let pipeName = $"Graver.Test.{id}"
+let pipeName = $"{Ipc.pipeName()}.Test.{id}"
 let client = Ipc.Client(pipeName)
 let exe =
     match fsi.CommandLineArgs with
@@ -32,7 +32,8 @@ let withService test =
     start.Environment["LOCALAPPDATA"] <- folder.FullName
     use service = Process.Start(start)
     try
-        use pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous ||| PipeOptions.CurrentUserOnly)
+        use pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous ||| PipeOptions.CurrentUserOnly,
+                                             Security.Principal.TokenImpersonationLevel.Anonymous)
         pipe.Connect(5000)
         let send (data: string) =
             use timeout = new CancellationTokenSource(3000)

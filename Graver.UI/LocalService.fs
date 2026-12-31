@@ -34,7 +34,7 @@ module LocalService =
 
     let start () = task {
         checkUser ()
-        let client = Ipc.Client("Graver")
+        let client = Ipc.Client(Ipc.pipeName())
         let! running = online client
         if not running then
             let options = ProcessStartInfo(service, "--pipe", UseShellExecute = false, CreateNoWindow = true,

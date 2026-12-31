@@ -18,7 +18,7 @@ Offline Pinyin IME for Windows, in development. Rust provides the TSF front end 
 | `crates/graver-tsf` | TSF DLL loaded by host applications (not yet registered) |
 | `Graver.UI` | Settings window |
 
-The text service CLSID is fixed in `crates/graver-tsf`. Do not change it before registration is complete. The named pipe is `\\.\pipe\Graver`.
+The text service CLSID is fixed in `crates/graver-tsf`. Do not change it before registration is complete. The per-user pipe is `\\.\pipe\Graver.<SID>`. Test instances append `.Test.<id>`.
 
 ## Build
 

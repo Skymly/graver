@@ -9,18 +9,19 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 
 use windows::{
     Win32::{
-        Foundation::HANDLE,
+        Foundation::{HANDLE, HLOCAL, LocalFree},
         Security::{
-            ACL, ACL_REVISION, AddAccessAllowedAce, CopySid, GetLengthSid, GetTokenInformation,
-            InitializeAcl, InitializeSecurityDescriptor, IsValidSecurityDescriptor,
-            PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES,
-            SECURITY_DESCRIPTOR, SetSecurityDescriptorControl, SetSecurityDescriptorDacl,
-            SetSecurityDescriptorOwner, TOKEN_QUERY, TOKEN_USER, TokenUser,
+            ACL, ACL_REVISION, AddAccessAllowedAce, Authorization::ConvertSidToStringSidW, CopySid,
+            GetLengthSid, GetTokenInformation, InitializeAcl, InitializeSecurityDescriptor,
+            IsValidSecurityDescriptor, PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED,
+            SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SetSecurityDescriptorControl,
+            SetSecurityDescriptorDacl, SetSecurityDescriptorOwner, TOKEN_QUERY, TOKEN_USER,
+            TokenUser,
         },
         Storage::FileSystem::FILE_ALL_ACCESS,
         System::Threading::{GetCurrentProcess, OpenProcessToken},
     },
-    core::Error,
+    core::{Error, PWSTR},
 };
 
 use crate::ServiceError;
@@ -162,6 +163,20 @@ fn current_user_sid() -> Result<Vec<u64>, ServiceError> {
 
 fn windows_error(err: Error) -> ServiceError {
     ServiceError::Windows(err.to_string())
+}
+
+pub fn user_pipe_name() -> Result<String, ServiceError> {
+    let sid = current_user_sid()?;
+    // SAFETY: the aligned SID buffer outlives conversion. The returned string
+    // is allocated by Windows and must be freed even if UTF-16 decoding fails.
+    let mut wide = PWSTR::null();
+    let text = unsafe {
+        ConvertSidToStringSidW(PSID(sid.as_ptr() as *mut _), &mut wide).map_err(windows_error)?;
+        let decoded = wide.to_string();
+        LocalFree(Some(HLOCAL(wide.0.cast())));
+        decoded.map_err(|err| ServiceError::Windows(err.to_string()))?
+    };
+    Ok(format!("{}.{text}", graver_ipc::PIPE_NAME))
 }
 
 #[cfg(test)]

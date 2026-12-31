@@ -18,7 +18,7 @@
 | `crates/graver-tsf` | 供宿主載入的 TSF DLL，目前尚未註冊 |
 | `Graver.UI` | 設定視窗 |
 
-文字服務的 CLSID 固定於 `crates/graver-tsf`。完成註冊前請勿修改。管道名稱為 `\\.\pipe\Graver`。
+文字服務的 CLSID 固定於 `crates/graver-tsf`。完成註冊前請勿修改。每位使用者的管道名稱為 `\\.\pipe\Graver.<SID>`，測試執行個體附加 `.Test.<id>`。
 
 ## 建置
 

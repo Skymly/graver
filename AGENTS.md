@@ -17,7 +17,7 @@ dotnet build Graver.slnx
 
 ## Architecture & Invariants
 
-- **Crate boundaries**: `crates/graver-engine` stays Windows-independent; `crates/graver-ipc` owns length-prefixed JSON framing over `\\.\pipe\Graver`; `crates/graver-service` runs as a per-user process granting pipe access only to the current user and rejecting remote clients.
+- **Crate boundaries**: `crates/graver-engine` stays Windows-independent; `crates/graver-ipc` owns length-prefixed JSON framing over `\\.\pipe\Graver.<SID>` (`.Test.<id>` suffix for test instances); `crates/graver-service` runs as a per-user process granting pipe access only to the current user and rejecting remote clients. Clients use anonymous SQOS and check the server identity before writing.
 - **Fixed CLSID**: The TSF text-service CLSID in `crates/graver-tsf` must **not** be changed before system registration is finalized (future 32-bit and 64-bit DLLs must share the same CLSID).
 - **Input handling**: Keys held with `Ctrl` or `Alt` must pass back to the host application; `unsafe_op_in_unsafe_fn` is warned workspace-wide.
 

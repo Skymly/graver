@@ -9,7 +9,8 @@ host STA: ITfThreadMgr → ITfKeyEventSink → FIFO → Windows thread pool
 Graver.UI (F#/Avalonia) ───── local pipe ────→ graver-ipc / service
 ```
 
-- 连接是会话，不是用户身份。管道 `\\.\pipe\Graver`，只允许当前 SID、拒远端；不向 AppContainer 额外授权。帧为 LE u32 + 1..1048576 字节 UTF-8 JSON。v1 `ping/reset/deactivate/key` 保留，旧连接 `key` 是 latin-buffer，TSF 必须先 `start_pinyin`，得到空 `update` 后才接键。每连接顺序 id；失败丢弃连接，不重放已提交请求。`update` 新增从 0 起的 `page/selected`、总 `pages`、UTF-16 `cursor`，只传当前页，注释独立于 `text`。
+- 管道 `\\.\pipe\Graver.<SID>` 按用户隔离，测试实例追加 `.Test.<id>`。只允许当前 SID、拒远端，不向 AppContainer 额外授权。客户端使用匿名 SQOS，TSF 在首帧前校验服务进程的用户 SID，设置端校验管道所有者。SID 无法鉴别同一用户下的不同程序，也不能阻止抢占名称造成拒绝服务。
+- 每个连接是独立会话。帧为 LE u32 + 1..1048576 字节 UTF-8 JSON。v1 `ping/reset/deactivate/key` 保留，旧连接 `key` 是 latin-buffer，TSF 必须先 `start_pinyin`，得到空 `update` 后才接键。每连接顺序 id；失败丢弃连接，不重放已提交请求。`update` 新增从 0 起的 `page/selected`、总 `pages`、UTF-16 `cursor`，只传当前页，注释独立于 `text`。
 - TSF 不链接引擎、Serde、UI 运行时；后台仅有管道和自有消息，Windows 线程池回调单独持有 DLL 引用。每连接最多一帧在途。窗口消息仅唤醒，不信任外部窗口消息携带的文本。STA 重新比对焦点和代次，失焦丢弃待处理回复；异步编辑不借用旧 cookie。`Ctrl`/`Alt` 及未就绪的连接透传。已接收按键发生断线不能事后把物理事件交还宿主，尝试保留可打印文本，这与断线前直接透传不同。
 - [TSF 注册](https://learn.microsoft.com/windows/win32/tsf/text-service-registration) 使用固定 CLSID、语言 0804、既有 profile GUID、Apartment、键盘 category。开发版不声明尚未实现的安全桌面、UIElement 或沉浸式能力，不修改默认键盘。正式发行还需要[签名与兼容性检查](https://learn.microsoft.com/windows/apps/develop/input/input-method-editors)。
 - [TF_IAS_QUERYONLY](https://learn.microsoft.com/windows/win32/tsf/tf-ias--constants) 先取得范围再开始组字。响应在按键回调外，使用 [TF_ES_ASYNCDONTCARE](https://learn.microsoft.com/windows/win32/api/msctf/nf-msctf-itfcontext-requesteditsession) 允许 TSF 延迟写入。Win32 原生弹窗 `WS_EX_NOACTIVATE`、`MA_NOACTIVATE`，无 Avalonia 注入；仍需比较不同宿主布局延迟、无障碍及跨进程窗口方案。
