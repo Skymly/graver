@@ -56,7 +56,17 @@ const TIMEOUTS: Timeouts = Timeouts {
 };
 
 pub fn serve_pipe(name: &str) -> Result<(), ServiceError> {
+    listen(name, None)
+}
+
+pub fn serve_test_pipe(id: u32, step_ms: Option<u16>) -> Result<(), ServiceError> {
+    let name = format!("{}.Test.{id}", crate::user_pipe_name()?);
+    listen(&name, step_ms.map(|ms| Duration::from_millis(ms.into())))
+}
+
+fn listen(name: &str, step: Option<Duration>) -> Result<(), ServiceError> {
     let mut listener = Listener::new(name, MAX_SESSIONS)?;
+    listener.test_step = step;
     let settings = Arc::new(Store::local());
     eprintln!("Graver service listening on {name}");
     loop {
@@ -71,6 +81,7 @@ struct Listener<'a> {
     idle: Receiver<Pipe>,
     recycle: SyncSender<Pipe>,
     remaining: usize,
+    test_step: Option<Duration>,
 }
 
 impl<'a> Listener<'a> {
@@ -83,6 +94,7 @@ impl<'a> Listener<'a> {
             idle,
             recycle,
             remaining: limit - 1,
+            test_step: None,
         })
     }
 
@@ -126,8 +138,20 @@ impl<'a> Listener<'a> {
             recycle: self.recycle.clone(),
         };
         let settings = Arc::clone(settings);
+        let step = self.test_step;
         if let Err(err) = thread::Builder::new().spawn(move || {
-            let result = session(lease.pipe.as_mut().unwrap(), &settings, timeouts);
+            let pipe = lease.pipe.as_mut().unwrap();
+            // Isolated test instances may advance the learning clock once per
+            // frame. Pipe deadlines always use real monotonic time.
+            let result = if let Some(step) = step {
+                let mut now = Instant::now();
+                session_with_clock(pipe, &settings, timeouts, || {
+                    now += step;
+                    now
+                })
+            } else {
+                session(pipe, &settings, timeouts)
+            };
             if let Err(err) = result
                 && !matches!(err, ServiceError::Disconnected)
                 && !matches!(err, ServiceError::Io(ref e) if e.kind() == io::ErrorKind::TimedOut)
@@ -165,6 +189,15 @@ pub fn serve_pipe_once(name: &str, ready: &AtomicBool) -> Result<(), ServiceErro
 }
 
 fn session(pipe: &mut Pipe, settings: &Store, timeouts: Timeouts) -> Result<(), ServiceError> {
+    session_with_clock(pipe, settings, timeouts, Instant::now)
+}
+
+fn session_with_clock(
+    pipe: &mut Pipe,
+    settings: &Store,
+    timeouts: Timeouts,
+    mut clock: impl FnMut() -> Instant,
+) -> Result<(), ServiceError> {
     let mut engine = Engine::new();
     let mut decoder = FrameDecoder::new();
     let mut buf = [0u8; 4096];
@@ -183,7 +216,7 @@ fn session(pipe: &mut Pipe, settings: &Store, timeouts: Timeouts) -> Result<(), 
             deadline = Instant::now() + timeouts.io;
         }
         for payload in frames {
-            let response = dispatch_frame(&mut engine, &payload, settings)?;
+            let response = dispatch_frame(&mut engine, &payload, settings, clock())?;
             match pipe.write_all(&encode_response(&response)?, timeouts.io) {
                 Ok(()) => {}
                 Err(ServiceError::Disconnected) => return Ok(()),
@@ -445,6 +478,207 @@ mod tests {
                 alt: false,
             })
             .unwrap()
+    }
+
+    #[test]
+    fn ordered_pins_reorder_recover_and_unpin_without_changing_the_dictionary() {
+        use graver_ipc::{PinnedEntry, Settings};
+        let dir = crate::settings::tests::TestDir::new();
+        let path = dir.0.join("settings-v1.json");
+        let entries = |a: &str, b: &str| {
+            [a, b]
+                .into_iter()
+                .map(|word| PinnedEntry {
+                    code: "shi".into(),
+                    word: word.into(),
+                })
+                .collect::<Vec<_>>()
+        };
+        for attempt in 0..3 {
+            let store = Store::load(path.clone());
+            let name = unique_pipe_name("pinning");
+            let mut pipe = create_pipe(&name).unwrap();
+            let client = wait_client(&name);
+            connect(&mut pipe).unwrap();
+            thread::scope(|scope| {
+                let server = scope.spawn(|| session(&mut pipe, &store, TIMEOUTS));
+                let mut client = client;
+                let mut exchange = |r| {
+                    client
+                        .write_all(&encode_request(&r).unwrap(), TIMEOUTS.io)
+                        .unwrap();
+                    read_response(&mut client).unwrap()
+                };
+                let save = |revision, entries| Request::SavePinned {
+                    v: 1,
+                    id: 2,
+                    revision,
+                    entries,
+                };
+                let get = Request::GetPinned { v: 1, id: 1 };
+                let mut expected = ["是", "時"];
+                if attempt == 0 {
+                    assert!(matches!(
+                        exchange(get),
+                        Response::Pinned { revision: 0, .. }
+                    ));
+                    let settings = Settings {
+                        traditional: true,
+                        fixed_first: true,
+                        ..Default::default()
+                    };
+                    assert!(matches!(
+                        exchange(Request::SaveSettings {
+                            v: 1,
+                            id: 1,
+                            settings
+                        }),
+                        Response::Settings { .. }
+                    ));
+                    assert!(matches!(
+                        exchange(save(0, entries("事", "时"))),
+                        Response::Pinned { revision: 1, .. }
+                    ));
+                    assert!(
+                        matches!(exchange(save(0,vec![])),Response::Error{message,..} if message=="pinned:conflict")
+                    );
+                    assert!(matches!(
+                        exchange(save(1, entries("时", "事"))),
+                        Response::Pinned { revision: 2, .. }
+                    ));
+                    expected = ["時", "事"];
+                } else if attempt == 1 {
+                    assert!(
+                        matches!(exchange(get),Response::Pinned{revision:2,entries:rows,..} if rows==entries("时","事"))
+                    );
+                    assert!(matches!(
+                        exchange(save(2, vec![])),
+                        Response::Pinned { revision: 3, .. }
+                    ));
+                } else {
+                    assert!(
+                        matches!(exchange(get),Response::Pinned{revision:3,entries:rows,..} if rows.is_empty())
+                    );
+                }
+                exchange(Request::StartPinyin { v: 1, id: 3 });
+                for ch in "shi".chars() {
+                    let key = graver_ipc::KeyMessage {
+                        kind: graver_ipc::KeyKindMessage::Char { ch },
+                        ctrl: false,
+                        alt: false,
+                        shift: false,
+                    };
+                    if let Response::Update { candidates, .. } =
+                        exchange(Request::Key { v: 1, id: 4, key })
+                    {
+                        if ch == 'i' {
+                            assert_eq!(
+                                candidates[..2]
+                                    .iter()
+                                    .map(|c| c.text.as_str())
+                                    .collect::<Vec<_>>(),
+                                expected
+                            );
+                        }
+                    } else {
+                        panic!("missing input update");
+                    }
+                }
+                drop(client);
+                server.join().unwrap().unwrap();
+            });
+        }
+    }
+
+    #[test]
+    fn traditional_output_disambiguates_words_on_the_wire() {
+        use graver_tsf::KeyKind::*;
+        with_pinyin(
+            graver_ipc::Settings {
+                traditional: true,
+                ..Default::default()
+            },
+            |client| {
+                for (code, expected) in [
+                    ("toufa", "頭髮"),
+                    ("faxian", "發現"),
+                    ("ganzao", "乾燥"),
+                    ("ganhuo", "幹活"),
+                    ("huanghou", "皇后"),
+                    ("houmian", "後面"),
+                    ("miantiao", "麵條"),
+                    ("ruanjian", "軟件"),
+                ] {
+                    for (i, c) in code.char_indices() {
+                        let update = press(client, Char(c));
+                        if i + 1 == code.len() {
+                            assert_eq!(update.candidates[0], expected);
+                        }
+                    }
+                    assert_eq!(press(client, Space).commit.as_deref(), Some(expected));
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn learned_backspace_crosses_the_pipe_at_an_injected_three_second_boundary() {
+        use graver_tsf::KeyKind::*;
+        use std::sync::atomic::AtomicU64;
+        let name = unique_pipe_name("learning");
+        let dir = crate::settings::tests::TestDir::new();
+        let store = Store::load(dir.0.join("settings-v1.json"));
+        store
+            .save(graver_ipc::Settings {
+                learn: true,
+                traditional: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let start = Instant::now();
+        let millis = AtomicU64::new(0);
+        let mut pipe = create_pipe(&name).unwrap();
+        let client = graver_tsf::Session::connect(&name).unwrap();
+        connect(&mut pipe).unwrap();
+        thread::scope(|scope| {
+            let server = scope.spawn(|| {
+                session_with_clock(&mut pipe, &store, TIMEOUTS, || {
+                    start + Duration::from_millis(millis.load(Ordering::SeqCst))
+                })
+            });
+            let mut client = client;
+            assert!(client.start_pinyin().unwrap().traditional);
+            for (elapsed, kind, count) in [
+                (2999, Backspace, 0),
+                (3000, UndoLearning, 0),
+                (3001, Backspace, 1),
+                (0, UndoLearning, 1),
+            ] {
+                for ch in "zhongguo".chars() {
+                    press(&mut client, Char(ch));
+                }
+                let reply = press(&mut client, Space);
+                assert_eq!(reply.commit.as_deref(), Some("中國"));
+                assert!(reply.can_undo_learning);
+                assert!(store.learning.snapshot().contains_key("中国"));
+                millis.fetch_add(elapsed, Ordering::SeqCst);
+                for _ in 0..2 {
+                    let undone = press(&mut client, kind);
+                    assert!(
+                        !undone.consumed && !undone.can_undo_learning && undone.commit.is_none()
+                    );
+                    assert_eq!(
+                        store.learning.snapshot().get("中国").copied().unwrap_or(0),
+                        count
+                    );
+                }
+            }
+            drop(client);
+            server.join().unwrap().unwrap();
+        });
+        assert_eq!(store.learning.check(false).unwrap(), 1);
+        store.learning.delete("中国").unwrap();
+        assert_eq!(store.learning.check(false).unwrap(), 0);
     }
 
     #[test]

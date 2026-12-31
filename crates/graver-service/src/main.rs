@@ -1,6 +1,6 @@
 use graver_engine::Engine;
 use graver_ipc::PIPE_NAME;
-use graver_service::{ServiceError, serve_pipe, serve_stream, user_pipe_name};
+use graver_service::{ServiceError, serve_pipe, serve_stream, serve_test_pipe, user_pipe_name};
 
 fn main() {
     if let Err(err) = run() {
@@ -31,7 +31,12 @@ fn run() -> Result<(), ServiceError> {
                 .and_then(|s| s.parse::<u32>().ok())
                 .ok_or(std::io::ErrorKind::InvalidInput)
                 .map_err(std::io::Error::from)?;
-            serve_pipe(&format!("{}.Test.{id}", user_pipe_name()?))
+            let step = std::env::args()
+                .nth(3)
+                .map(|v| v.parse::<u16>())
+                .transpose()
+                .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+            serve_test_pipe(id, step)
         }
         Some(other) => {
             eprintln!("unknown argument: {other}");

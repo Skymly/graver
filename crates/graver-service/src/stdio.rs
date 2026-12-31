@@ -22,7 +22,7 @@ pub fn serve_stream<R: Read, W: Write>(
             return Ok(());
         }
         for payload in decoder.push(&buf[..read])? {
-            let response = dispatch_frame(engine, &payload, &store)?;
+            let response = dispatch_frame(engine, &payload, &store, std::time::Instant::now())?;
             writer.write_all(&encode_response(&response)?)?;
             writer.flush()?;
         }

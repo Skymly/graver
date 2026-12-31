@@ -22,9 +22,11 @@ mod pinyin;
 pub mod pinyin_min;
 mod punctuation;
 pub mod shuangpin;
+pub mod traditional;
 
 /// Counts for explicitly confirmed entries of the offline dictionary only.
 pub type Frequencies = BTreeMap<String, u32>;
+pub type PinnedWords = BTreeMap<String, Vec<String>>;
 
 const MAX_PREEDIT_UTF16: usize = 512;
 
@@ -101,6 +103,7 @@ pub struct Update {
 pub struct Engine {
     preedit: String,
     pinyin: Option<pinyin::Pinyin>,
+    recent: Option<(String, u64, std::time::Instant)>,
 }
 
 impl Engine {
@@ -169,6 +172,38 @@ impl Engine {
         &self.preedit
     }
 
+    pub fn set_traditional(&mut self, enabled: bool) {
+        if let Some(pinyin) = &mut self.pinyin
+            && self.preedit.is_empty()
+        {
+            pinyin.traditional = enabled;
+        }
+    }
+
+    pub fn set_pinned(&mut self, pins: Arc<PinnedWords>) {
+        if let Some(pinyin) = &mut self.pinyin
+            && self.preedit.is_empty()
+        {
+            pinyin.pins = pins;
+        }
+    }
+
+    /// The storage token distinguishes a word from a later re-learning after
+    /// a clear or deletion. Time is supplied by the session, never by IPC.
+    pub fn learned_at(&mut self, word: String, token: u64, now: std::time::Instant) {
+        self.recent = Some((word, token, now));
+    }
+
+    pub fn can_undo_learning(&self) -> bool {
+        self.recent.is_some()
+    }
+
+    pub fn undo_learning_at(&mut self, now: std::time::Instant) -> Option<(String, u64)> {
+        let (word, token, committed) = self.recent.take()?;
+        (now.checked_duration_since(committed)? <= std::time::Duration::from_secs(3))
+            .then_some((word, token))
+    }
+
     pub fn set_learning(&mut self, counts: Option<Arc<Frequencies>>, fixed_first: bool) {
         if self.preedit.is_empty()
             && let Some(pinyin) = &mut self.pinyin
@@ -185,6 +220,7 @@ impl Engine {
     }
 
     pub fn handle(&mut self, input: Input) -> Update {
+        self.recent = None;
         if let Some(pinyin) = &mut self.pinyin {
             let update = pinyin.handle(input);
             self.preedit.clone_from(&update.preedit);

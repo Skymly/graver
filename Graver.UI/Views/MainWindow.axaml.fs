@@ -17,6 +17,8 @@ type MainWindow () as this =
                 vm.Phrases.LoadCommand.Execute(null)
             | :? MainWindowViewModel as vm when sections.SelectedIndex = 2 && not vm.Shuangpin.Ready ->
                 vm.Shuangpin.LoadCommand.Execute(null)
+            | :? MainWindowViewModel as vm when sections.SelectedIndex = 3 && not vm.Pinned.Ready ->
+                vm.Pinned.LoadCommand.Execute(null)
             | _ -> ())
         this.FindControl<Button>("ImportPhrases").Click.Add(fun _ ->
             let vm = this.DataContext :?> MainWindowViewModel

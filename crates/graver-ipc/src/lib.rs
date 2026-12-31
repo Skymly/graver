@@ -57,6 +57,28 @@ pub enum Request {
         v: u32,
         id: u64,
     },
+    ListLearning {
+        v: u32,
+        id: u64,
+    },
+    DeleteLearning {
+        v: u32,
+        id: u64,
+        #[serde(default)]
+        word: String,
+    },
+    GetPinned {
+        v: u32,
+        id: u64,
+    },
+    SavePinned {
+        v: u32,
+        id: u64,
+        #[serde(default)]
+        revision: u64,
+        #[serde(default)]
+        entries: Vec<PinnedEntry>,
+    },
     GetPhrases {
         v: u32,
         id: u64,
@@ -108,6 +130,10 @@ impl Request {
             | Self::ResetSettings { v, .. }
             | Self::LearningCount { v, .. }
             | Self::ClearLearning { v, .. }
+            | Self::ListLearning { v, .. }
+            | Self::DeleteLearning { v, .. }
+            | Self::GetPinned { v, .. }
+            | Self::SavePinned { v, .. }
             | Self::GetPhrases { v, .. }
             | Self::SavePhrases { v, .. }
             | Self::GetShuangpin { v, .. }
@@ -127,6 +153,10 @@ impl Request {
             | Self::ResetSettings { id, .. }
             | Self::LearningCount { id, .. }
             | Self::ClearLearning { id, .. }
+            | Self::ListLearning { id, .. }
+            | Self::DeleteLearning { id, .. }
+            | Self::GetPinned { id, .. }
+            | Self::SavePinned { id, .. }
             | Self::GetPhrases { id, .. }
             | Self::SavePhrases { id, .. }
             | Self::GetShuangpin { id, .. }
@@ -136,6 +166,37 @@ impl Request {
             | Self::Key { id, .. } => *id,
         }
     }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PinnedEntry {
+    pub code: String,
+    pub word: String,
+}
+
+pub fn valid_pins(entries: &[PinnedEntry]) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    entries.len() <= 1024
+        && entries.iter().all(|entry| {
+            (1..=64).contains(&entry.code.len())
+                && entry.code.starts_with(|ch: char| ch.is_ascii_lowercase())
+                && entry
+                    .code
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || matches!(b, b';' | b'\''))
+                && !entry.word.trim().is_empty()
+                && entry.word.encode_utf16().count() <= 32
+                && !entry.word.chars().any(char::is_control)
+                && seen.insert((&entry.code, &entry.word))
+        })
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LearnedEntry {
+    pub word: String,
+    pub count: u32,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -241,6 +302,8 @@ pub struct Settings {
     pub input_mode: InputMode,
     #[serde(default)]
     pub shuangpin_scheme: SchemeId,
+    #[serde(default)]
+    pub traditional: bool,
 }
 
 fn enabled() -> bool {
@@ -269,6 +332,7 @@ impl Default for Settings {
             fuzzy: FuzzyPairs::default(),
             input_mode: InputMode::FullPinyin,
             shuangpin_scheme: SchemeId::Xiaohe,
+            traditional: false,
         }
     }
 }
@@ -302,6 +366,7 @@ pub struct KeyMessage {
 pub enum KeyKindMessage {
     Char { ch: char },
     Backspace,
+    UndoLearning,
     Escape,
     Space,
     Enter,
@@ -329,6 +394,22 @@ pub struct CandidateMessage {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Response {
+    Pinned {
+        v: u32,
+        id: u64,
+        #[serde(default)]
+        revision: u64,
+        #[serde(default)]
+        entries: Vec<PinnedEntry>,
+        #[serde(default)]
+        recovered: bool,
+    },
+    Learned {
+        v: u32,
+        id: u64,
+        #[serde(default)]
+        entries: Vec<LearnedEntry>,
+    },
     Shuangpin {
         v: u32,
         id: u64,
@@ -402,6 +483,10 @@ pub enum Response {
         input_mode: InputMode,
         #[serde(default)]
         shuangpin_scheme: SchemeId,
+        #[serde(default)]
+        traditional: bool,
+        #[serde(default)]
+        can_undo_learning: bool,
         commit: Option<String>,
         #[serde(default)]
         commit_cursor_back: usize,
@@ -506,6 +591,42 @@ mod tests {
         let response = Response::Pong { v: 1, id: 1 };
         let json = serde_json::to_string(&response).unwrap();
         assert!(json.contains("\"op\":\"pong\""));
+    }
+
+    #[test]
+    fn pinned_pairs_are_ordered_unique_and_bounded_in_host_units() {
+        let entry = |code: &str, word: &str| PinnedEntry {
+            code: code.into(),
+            word: word.into(),
+        };
+        let mut entries = vec![
+            entry("shi", "时"),
+            entry("shi", "是"),
+            entry("us", "时"),
+            entry("bzj;", "北京"),
+        ];
+        assert!(valid_pins(&entries));
+        let encoded = encode_request(&Request::SavePinned {
+            v: 1,
+            id: 8,
+            revision: 9,
+            entries: entries.clone(),
+        })
+        .unwrap();
+        assert!(
+            matches!(decode_request(&encoded[4..]).unwrap(),Request::SavePinned{entries:got,revision:9,..} if got==entries)
+        );
+        entries.push(entries[0].clone());
+        assert!(!valid_pins(&entries));
+        for item in [
+            entry("a", ""),
+            entry("a", "a\n"),
+            entry("a", &"𠀀".repeat(17)),
+            entry("!", "字"),
+            entry(&"a".repeat(65), "字"),
+        ] {
+            assert!(!valid_pins(&[item]));
+        }
     }
 
     #[test]

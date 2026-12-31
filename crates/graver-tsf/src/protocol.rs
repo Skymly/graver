@@ -23,6 +23,7 @@ pub enum ProtocolError {
 pub enum KeyKind {
     Char(char),
     Backspace,
+    UndoLearning,
     Escape,
     Space,
     Enter,
@@ -83,6 +84,8 @@ pub struct CompositionUpdate {
     pub second_third_semicolon_quote: bool,
     pub shuangpin: bool,
     pub shuangpin_scheme: &'static str,
+    pub traditional: bool,
+    pub can_undo_learning: bool,
 }
 
 impl Default for CompositionUpdate {
@@ -113,6 +116,8 @@ impl Default for CompositionUpdate {
             second_third_semicolon_quote: false,
             shuangpin: false,
             shuangpin_scheme: "xiaohe",
+            traditional: false,
+            can_undo_learning: false,
         }
     }
 }
@@ -219,6 +224,10 @@ pub fn parse_response(payload: &[u8]) -> Result<ClientResponse, ProtocolError> {
                 other => Some(other.as_str()?.to_owned()),
             };
             let consumed = value.field("consumed")?.as_bool()?;
+            let can_undo_learning = value.bool_or("can_undo_learning", false)?;
+            if can_undo_learning && (!consumed || commit.as_deref().is_none_or(str::is_empty)) {
+                return Err(ProtocolError::Invalid);
+            }
             let commit_cursor_back = value.number_or("commit_cursor_back", 0)?;
             if preedit.chars().any(char::is_control)
                 || commit.as_deref().is_some_and(|s| {
@@ -266,6 +275,8 @@ pub fn parse_response(payload: &[u8]) -> Result<ClientResponse, ProtocolError> {
             Ok(ClientResponse::Update(CompositionUpdate {
                 shuangpin,
                 shuangpin_scheme,
+                traditional: value.bool_or("traditional", false)?,
+                can_undo_learning,
                 id,
                 preedit,
                 cursor,
@@ -306,6 +317,7 @@ fn encode_key_json(id: u64, key: &KeyRequest) -> String {
             push_json_string(&mut out, &ch.to_string());
         }
         KeyKind::Backspace => out.push_str(r#""backspace""#),
+        KeyKind::UndoLearning => out.push_str(r#""undo_learning""#),
         KeyKind::Escape => out.push_str(r#""escape""#),
         KeyKind::Space => out.push_str(r#""space""#),
         KeyKind::Enter => out.push_str(r#""enter""#),
@@ -756,6 +768,29 @@ mod tests {
                 message: "unsupported protocol version 99".into(),
             }
         );
+    }
+
+    #[test]
+    fn learning_undo_is_opt_in_for_committed_updates_only() {
+        let frame = |commit: &str| {
+            format!(
+                r#"{{"op":"update","v":1,"id":3,"preedit":"","candidates":[],"commit":{commit},"consumed":true,"traditional":true,"can_undo_learning":true}}"#
+            )
+        };
+        assert!(matches!(
+            parse_response(frame(r#""中國""#).as_bytes()),
+            Ok(ClientResponse::Update(CompositionUpdate {
+                traditional: true,
+                can_undo_learning: true,
+                ..
+            }))
+        ));
+        for commit in ["null", r#""""#] {
+            assert_eq!(
+                parse_response(frame(commit).as_bytes()),
+                Err(ProtocolError::Invalid)
+            );
+        }
     }
 
     #[test]

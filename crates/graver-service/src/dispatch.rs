@@ -4,10 +4,11 @@ use graver_engine::{
     ShuangpinScheme, Update,
 };
 use graver_ipc::{
-    CandidateMessage, InputMode, KeyKindMessage, KeyMessage, PROTOCOL_VERSION, ProtocolError,
-    Request, Response, SchemeId, Settings, decode_request,
+    CandidateMessage, InputMode, KeyKindMessage, KeyMessage, LearnedEntry, PROTOCOL_VERSION,
+    ProtocolError, Request, Response, SchemeId, Settings, decode_request,
 };
 use std::sync::Arc;
+use std::time::Instant;
 
 pub fn dispatch(engine: &mut Engine, request: Request) -> Response {
     dispatch_with(engine, request, &Store::default())
@@ -17,9 +18,10 @@ pub(crate) fn dispatch_frame(
     engine: &mut Engine,
     payload: &[u8],
     store: &Store,
+    now: Instant,
 ) -> Result<Response, ProtocolError> {
     match decode_request(payload) {
-        Ok(request) => Ok(dispatch_with(engine, request, store)),
+        Ok(request) => Ok(dispatch_at(engine, request, store, now)),
         Err(error) => {
             // Unknown bindings are not a second configuration language. Only
             // recover the envelope for a rejection; never echo submitted data.
@@ -40,6 +42,10 @@ pub(crate) fn dispatch_frame(
 }
 
 pub(crate) fn dispatch_with(engine: &mut Engine, request: Request, store: &Store) -> Response {
+    dispatch_at(engine, request, store, Instant::now())
+}
+
+fn dispatch_at(engine: &mut Engine, request: Request, store: &Store, now: Instant) -> Response {
     if request.version() != PROTOCOL_VERSION {
         return Response::Error {
             v: PROTOCOL_VERSION,
@@ -49,6 +55,73 @@ pub(crate) fn dispatch_with(engine: &mut Engine, request: Request, store: &Store
     }
 
     match request {
+        Request::GetPinned { id, .. } | Request::SavePinned { id, .. } => {
+            let pinned = if let Request::SavePinned {
+                revision, entries, ..
+            } = request
+            {
+                match store.save_pinned(revision, entries) {
+                    Ok(state) => state,
+                    Err(e) => {
+                        let message = match e.kind() {
+                            std::io::ErrorKind::WouldBlock => "pinned:conflict",
+                            std::io::ErrorKind::InvalidInput => "pinned:invalid",
+                            _ => "pinned:write",
+                        };
+                        return Response::Error {
+                            v: PROTOCOL_VERSION,
+                            id,
+                            message: message.into(),
+                        };
+                    }
+                }
+            } else {
+                store.pinned()
+            };
+            Response::Pinned {
+                v: PROTOCOL_VERSION,
+                id,
+                entries: Arc::unwrap_or_clone(pinned.entries),
+                revision: pinned.revision,
+                recovered: pinned.recovered,
+            }
+        }
+        Request::ListLearning { id, .. } | Request::DeleteLearning { id, .. } => {
+            let result = if let Request::DeleteLearning { word, .. } = request {
+                if word.is_empty() || word.len() > 48 || word.chars().any(char::is_control) {
+                    return Response::Error {
+                        v: PROTOCOL_VERSION,
+                        id,
+                        message: "learning:invalid".into(),
+                    };
+                }
+                store.learning.delete(&word)
+            } else {
+                store.learning.check(false).map(|_| ())
+            };
+            if result.is_err() {
+                return Response::Error {
+                    v: PROTOCOL_VERSION,
+                    id,
+                    message: "learning:storage".into(),
+                };
+            }
+            let mut entries: Vec<_> = store
+                .learning
+                .snapshot()
+                .iter()
+                .map(|(word, &count)| LearnedEntry {
+                    word: word.clone(),
+                    count,
+                })
+                .collect();
+            entries.sort_by_key(|entry| std::cmp::Reverse(entry.count));
+            Response::Learned {
+                v: PROTOCOL_VERSION,
+                id,
+                entries,
+            }
+        }
         Request::GetShuangpin { id, scheme, .. } => {
             let state = store.shuangpin();
             let selected = preset(scheme).unwrap_or(state.scheme);
@@ -175,6 +248,18 @@ pub(crate) fn dispatch_with(engine: &mut Engine, request: Request, store: &Store
         Request::Key { id, key, .. } => {
             let (settings, _) = store.snapshot();
             if engine.preedit().is_empty() {
+                if matches!(
+                    key.kind,
+                    KeyKindMessage::Backspace | KeyKindMessage::UndoLearning
+                ) && !key.ctrl
+                    && !key.alt
+                    && !key.shift
+                    && let Some((word, token)) = engine.undo_learning_at(now)
+                {
+                    store.learning.undo(&word, token);
+                }
+                engine.set_traditional(settings.traditional);
+                engine.set_pinned(store.pinned().book);
                 engine.set_punctuation(Punctuation {
                     chinese_punctuation: settings.chinese_punctuation,
                     full_width: settings.full_width,
@@ -212,8 +297,9 @@ pub(crate) fn dispatch_with(engine: &mut Engine, request: Request, store: &Store
             let update = engine.handle(Input::Key(to_key(key)));
             if let Some(word) = engine.take_selected_word()
                 && store.snapshot().0.learn
+                && let Some(token) = store.learning.record(word.clone())
             {
-                store.learning.record(word);
+                engine.learned_at(word, token, now);
             }
             update_response(id, update, settings, engine)
         }
@@ -266,7 +352,7 @@ fn to_key(key: KeyMessage) -> KeyEvent {
         KeyKindMessage::Tab => KeyKind::Tab,
         KeyKindMessage::Delete => KeyKind::Delete,
         KeyKindMessage::Digit { n } => KeyKind::Digit(n),
-        KeyKindMessage::Other => KeyKind::Other,
+        KeyKindMessage::Other | KeyKindMessage::UndoLearning => KeyKind::Other,
     };
     KeyEvent {
         kind,
@@ -315,6 +401,8 @@ fn update_response(id: u64, update: Update, settings: Settings, engine: &Engine)
         second_third_semicolon_quote: keys.second_third_semicolon_quote,
         input_mode,
         shuangpin_scheme,
+        traditional: settings.traditional,
+        can_undo_learning: engine.can_undo_learning(),
         candidates: update
             .candidates
             .into_iter()

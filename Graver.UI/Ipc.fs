@@ -1,9 +1,18 @@
 namespace Graver.UI
 
+open System.Text.Json.Serialization
+
+type PinnedEntry =
+    { [<JsonPropertyName("code")>] Code: string
+      [<JsonPropertyName("word")>] Word: string }
+
+type LearnedEntry = { Word: string; Count: uint32 }
+
 module Ipc =
 
     open System
     open System.Buffers.Binary
+    open System.Collections.Generic
     open System.IO
     open System.IO.Pipes
     open System.Security.Principal
@@ -70,6 +79,7 @@ module Ipc =
           fuzzy_retroflex: bool
           learn: bool
           fixed_first: bool
+          traditional: bool
           chinese_punctuation: bool
           full_width: bool
           auto_pair_punctuation: bool
@@ -86,7 +96,7 @@ module Ipc =
 
     let defaults =
         { page_size = 5; vertical = false; correct_gn = false; fuzzy_retroflex = false
-          learn = false; fixed_first = false
+          learn = false; fixed_first = false; traditional = false
           chinese_punctuation = true; full_width = false; auto_pair_punctuation = false
           page_pgup_pgdn = true; page_minus_equal = true; page_comma_period = false
           page_brackets = false; page_tab = false; bracket_select = true; second_third_semicolon_quote = false
@@ -95,6 +105,12 @@ module Ipc =
           input_mode = "full_pinyin"; shuangpin_scheme = "xiaohe" }
 
     type SourceDocument = { Source: string; Revision: uint64; Recovered: bool }
+    type Pinned = { Entries: PinnedEntry array; Revision: uint64; Recovered: bool }
+
+    let pinLimit = 1024
+    let validPinCode code = not (isNull code) && Regex.IsMatch(code, @"\A[a-z][a-z;']{0,63}\z")
+    let validPinWord word =
+        not (String.IsNullOrWhiteSpace(word)) && word.Length <= 32 && not (Seq.exists Char.IsControl word)
 
     exception ServiceRejectedException of string
 
@@ -125,6 +141,10 @@ module Ipc =
         | [| "shuangpin"; "conflict" |] -> schemeConflict
         | [| "shuangpin"; "write" |] -> "无法写入双拼方案，请检查本地文件和权限。"
         | [| "shuangpin"; "invalid"; reason |] -> schemeError reason
+        | [| "pinned"; "invalid" |] -> "固顶条目无效，请检查编码、词长和重复项。"
+        | [| "pinned"; "conflict" |] -> "固顶候选已被其他窗口修改。请先保留草稿，再重新读取。"
+        | [| "pinned"; "write" |] -> "无法写入固顶候选，请检查本地文件和权限。"
+        | [| "learning"; "invalid" |] -> "学习词条无效，请重新读取。"
         | [| "learning"; "storage" |] -> "词频文件损坏或无法写入。请检查本地文件和权限。"
         | _ -> "服务拒绝了请求，请检查配置和写入权限。"
 
@@ -191,6 +211,7 @@ module Ipc =
                   fuzzy_retroflex = data.GetProperty("fuzzy_retroflex").GetBoolean()
                   learn = data.GetProperty("learn").GetBoolean()
                   fixed_first = data.GetProperty("fixed_first").GetBoolean()
+                  traditional = optionalBool "traditional" defaults.traditional
                   chinese_punctuation = optionalBool "chinese_punctuation" defaults.chinese_punctuation
                   full_width = optionalBool "full_width" defaults.full_width
                   auto_pair_punctuation = optionalBool "auto_pair_punctuation" defaults.auto_pair_punctuation
@@ -217,6 +238,48 @@ module Ipc =
         }
         member this.LearningCount() = this.Learning("""{"v":1,"id":1,"op":"learning_count"}""")
         member this.ClearLearning() = this.Learning("""{"v":1,"id":1,"op":"clear_learning"}""")
+
+        member private this.Learned(request) = task {
+            let! root = this.Exchange request
+            let items = root.GetProperty("entries")
+            if root.GetProperty("op").GetString() <> "learned" || items.GetArrayLength() > 4096 then
+                raise (InvalidDataException())
+            let seen = HashSet<string>()
+            return
+                [| for item in items.EnumerateArray() do
+                       let word = item.GetProperty("word").GetString()
+                       let count = item.GetProperty("count").GetUInt32()
+                       if String.IsNullOrEmpty(word) || Encoding.UTF8.GetByteCount(word) > 48 ||
+                          Seq.exists Char.IsControl word || count = 0u || not (seen.Add(word)) then
+                           raise (InvalidDataException())
+                       yield { Word = word; Count = count } |]
+        }
+
+        member this.ListLearning() = this.Learned("""{"v":1,"id":1,"op":"list_learning"}""")
+        member this.DeleteLearning(word: string) =
+            this.Learned(JsonSerializer.Serialize({| op = "delete_learning"; v = 1; id = 1; word = word |}))
+
+        member private this.Pinned(request) = task {
+            let! root = this.Exchange request
+            let items = root.GetProperty("entries")
+            if root.GetProperty("op").GetString() <> "pinned" || items.GetArrayLength() > pinLimit then
+                raise (InvalidDataException())
+            let seen = HashSet<PinnedEntry>()
+            let entries =
+                [| for item in items.EnumerateArray() do
+                       let entry = { Code = item.GetProperty("code").GetString(); Word = item.GetProperty("word").GetString() }
+                       if not (validPinCode entry.Code && validPinWord entry.Word && seen.Add(entry)) then
+                           raise (InvalidDataException())
+                       yield entry |]
+            return { Entries = entries
+                     Revision = root.GetProperty("revision").GetUInt64()
+                     Recovered = root.GetProperty("recovered").GetBoolean() }
+        }
+
+        member this.ReadPinned() = this.Pinned("""{"v":1,"id":1,"op":"get_pinned"}""")
+        member this.SavePinned(revision: uint64, entries: PinnedEntry array) =
+            this.Pinned(JsonSerializer.Serialize({| op = "save_pinned"; v = 1; id = 1; revision = revision; entries = entries |}))
+
         member this.Save(value: Settings) =
             if value.page_size < 3 || value.page_size > 9 then invalidArg "value" "每页候选词数应为 3 到 9。"
             this.Settings("""{"v":1,"id":1,"op":"save_settings","settings":""" + JsonSerializer.Serialize(value) + "}")

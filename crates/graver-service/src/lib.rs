@@ -12,7 +12,7 @@ mod settings;
 mod stdio;
 
 pub use dispatch::dispatch;
-pub use pipe::{serve_pipe, serve_pipe_once};
+pub use pipe::{serve_pipe, serve_pipe_once, serve_test_pipe};
 pub use security::user_pipe_name;
 pub use stdio::serve_stream;
 

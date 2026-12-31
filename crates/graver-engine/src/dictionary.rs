@@ -288,9 +288,13 @@ fn collect(input: &str, correct_gn: bool, fuzzy: FuzzyPairs, syllables: bool) ->
         return choices;
     }
     let composed = sentence(input, syllables);
+    // Readings such as "si" fill the base budget with exact words. Reserve
+    // space for the bounded fuzzy list without demoting any exact candidate.
+    let alternatives = fuzzy.matches(input);
+    let capacity = LIMIT + alternatives.len();
     let mut seen = HashSet::<&str>::new();
     let mut add = |text, code: &str, used, exact| {
-        if choices.len() < LIMIT && seen.insert(text) {
+        if choices.len() < capacity && seen.insert(text) {
             choices.push(Choice {
                 candidate: Candidate {
                     text: text.into(),
@@ -327,7 +331,7 @@ fn collect(input: &str, correct_gn: bool, fuzzy: FuzzyPairs, syllables: bool) ->
             add(word.text, word.code, input.len(), false);
         }
     }
-    for word in fuzzy.matches(input) {
+    for word in alternatives {
         add(word.text, word.code, input.len(), false);
     }
     if let Some(text) = composed.as_deref() {

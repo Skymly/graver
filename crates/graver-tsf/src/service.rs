@@ -112,6 +112,7 @@ struct Shared {
     pending: Cell<Option<KeyRequest>>,
     last_try: Cell<Option<Instant>>,
     erased_at: Cell<Option<Instant>>,
+    learned_at: Cell<Option<Instant>>,
     epoch: Cell<u64>,
     active: Cell<bool>,
     editing: Cell<bool>,
@@ -191,9 +192,25 @@ impl Shared {
         self.context.take();
         self.last_try.set(None);
         self.erased_at.set(None);
+        self.learned_at.set(None);
         if let Some(panel) = self.panel() {
             panel.hide();
         }
+    }
+
+    fn take_learning_signal(&self, key: &KeyRequest, repeat: bool) -> bool {
+        let Some(at) = self.learned_at.take() else {
+            return false;
+        };
+        !repeat
+            && !self.active.get()
+            && !self.editing.get()
+            && self.pending.get().is_none()
+            && !key.ctrl
+            && !key.alt
+            && !key.shift
+            && key.kind == KeyKind::Backspace
+            && at.elapsed() <= Duration::from_secs(3)
     }
 
     fn pump(&self) -> bool {
@@ -283,6 +300,7 @@ impl Shared {
     }
 
     fn enter_english(&self) -> Language {
+        self.learned_at.set(None);
         // Reset quotes on the worker, after all Chinese keys and before the
         // next one. Reconnecting here would lose an immediate second Shift.
         if let Some(connection) = self.idle.borrow_mut().as_mut() {
@@ -300,7 +318,13 @@ impl Shared {
         {
             return false;
         }
-        if self.pending.get().is_some() || self.editing.get() {
+        if self
+            .pending
+            .get()
+            .is_some_and(|key| key.kind != KeyKind::UndoLearning)
+            || !self.queue.borrow().is_empty()
+            || self.editing.get()
+        {
             self.language.replace(Language::Finishing(String::new()));
         } else if *self.language.borrow() == Language::English {
             self.language.replace(Language::Chinese);
@@ -367,6 +391,26 @@ impl Shared {
             self.idle.replace(Some(connection));
         }
         let Some(mut decision) = decision else { return };
+        if key.is_some_and(|key| key.kind == KeyKind::UndoLearning) {
+            // A notification can never request an edit on the host document.
+            if self.idle.borrow().is_some() {
+                if *self.language.borrow() == Language::English
+                    && let Some(connection) = self.idle.borrow_mut().as_mut()
+                {
+                    connection.reset_before_next_key();
+                }
+                self.reconcile_activity("");
+                if !self.pump() {
+                    self.cancel();
+                }
+                return;
+            }
+            if self.queue.borrow().is_empty() {
+                self.reset();
+                return;
+            }
+            decision = KeyDecision::ReturnToHost;
+        }
         if key.is_some_and(|key| key.kind == KeyKind::Backspace)
             && update.consumed
             && update.preedit.is_empty()
@@ -508,6 +552,9 @@ impl TextService_Impl {
         }
         // Also disarm on repeats and direct OnKeyDown, even for passthrough keys.
         self.shared.shift.set(false);
+        let undo = self
+            .shared
+            .take_learning_signal(key, lparam.0 & (1 << 30) != 0);
         if key.ctrl
             || key.alt
             || key_down(VK_LWIN.0)
@@ -516,6 +563,19 @@ impl TextService_Impl {
             || unsafe { GetKeyState(i32::from(VK_CAPITAL.0)) } & 1 != 0
             || !self.ready_for_input(context)
         {
+            return false;
+        }
+        if undo {
+            // A pass-through key only reaches OnTestKeyDown. Notify the same
+            // session once, without swallowing Backspace or crossing focus.
+            if self.allowed(context, false)
+                && !self.shared.enqueue(KeyRequest {
+                    kind: KeyKind::UndoLearning,
+                    ..*key
+                })
+            {
+                self.lose_focus();
+            }
             return false;
         }
         let prediction = if self.shared.finishing() {
@@ -904,6 +964,13 @@ impl ITfEditSession_Impl for ApplyEdit_Impl {
             }
             if self.epoch == self.shared.epoch.get() {
                 self.shared.editing.set(false);
+                if result.is_ok()
+                    && self.update.can_undo_learning
+                    && self.shared.queue.borrow().is_empty()
+                    && *self.shared.language.borrow() == Language::Chinese
+                {
+                    self.shared.learned_at.set(Some(Instant::now()));
+                }
                 self.shared.reconcile_activity(&self.update.preedit);
                 if result.is_err() || self.shared.idle.borrow().is_none() || !self.shared.pump() {
                     self.shared.cancel();
@@ -1750,6 +1817,57 @@ mod tests {
             let key = map_virtual_key(vk.0.into(), true, false, false);
             assert_eq!(wide.predict(true, &key), Prediction::Pass);
         }
+    }
+
+    #[test]
+    fn pending_undo_does_not_wait_for_a_nonexistent_edit_before_switching_language() {
+        let shared = Shared::default();
+        shared.learned_at.set(Some(Instant::now()));
+        shared.pending.set(Some(KeyRequest {
+            kind: KeyKind::UndoLearning,
+            ctrl: false,
+            alt: false,
+            shift: false,
+        }));
+        assert!(shared.toggle_language());
+        assert_eq!(*shared.language.borrow(), Language::English);
+        assert_eq!(shared.learned_at.get(), None);
+        assert!(shared.toggle_language());
+        assert_eq!(*shared.language.borrow(), Language::Chinese);
+        assert!(shared.queue.borrow().is_empty());
+    }
+
+    #[test]
+    fn idle_backspace_observes_learning_once_and_always_belongs_to_the_host() {
+        let shared = Shared::default();
+        let back = map_virtual_key(0x08, false, false, false);
+        for key in [
+            back,
+            KeyRequest { ctrl: true, ..back },
+            KeyRequest { alt: true, ..back },
+            KeyRequest {
+                shift: true,
+                ..back
+            },
+            KeyRequest {
+                kind: KeyKind::Left,
+                ..back
+            },
+        ] {
+            shared.learned_at.set(Some(Instant::now()));
+            assert_eq!(shared.take_learning_signal(&key, false), key == back);
+            assert!(!shared.take_learning_signal(&back, false));
+            assert_eq!(shared.settings.get().predict(false, &key), Prediction::Pass);
+        }
+        shared.learned_at.set(Some(Instant::now()));
+        assert!(!shared.take_learning_signal(&back, true));
+        shared
+            .learned_at
+            .set(Some(Instant::now() - Duration::from_secs(4)));
+        assert!(!shared.take_learning_signal(&back, false));
+        shared.learned_at.set(Some(Instant::now()));
+        shared.reset();
+        assert!(!shared.take_learning_signal(&back, false));
     }
 
     #[test]

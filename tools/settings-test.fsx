@@ -125,6 +125,18 @@ let checkReplies () =
     check (not (bad.Shuangpin.Status.Contains("untrusted"))) "echoed untrusted scheme diagnostics"
     respond """{"v":1,"id":1,"op":"error","message":"shuangpin:write"}""" bad.Shuangpin.LoadCommand
     check (bad.Shuangpin.Status.Contains("无法写入")) "lost scheme storage rejection"
+    respond """{"v":1,"id":1,"op":"pinned","entries":[{"code":"!","word":"untrusted"}],"revision":1,"recovered":false}""" bad.Pinned.LoadCommand
+    check (not bad.Pinned.Ready && bad.Pinned.Entries.Length = 0 && not (bad.Pinned.Status.Contains("untrusted"))) "displayed malformed pins"
+    respond """{"v":1,"id":1,"op":"error","message":"pinned:write:untrusted"}""" bad.Pinned.LoadCommand
+    check (bad.Pinned.Status = "服务拒绝了请求，请检查配置和写入权限。") "displayed unknown pin rejection"
+    respond """{"v":1,"id":1,"op":"error","message":"pinned:write"}""" bad.Pinned.LoadCommand
+    check (bad.Pinned.Status.Contains("无法写入")) "lost pinned storage rejection"
+    let malformed = replyOnce name 0 """{"v":1,"id":1,"op":"learned","entries":[{"word":"untrusted","count":0}]}"""
+    try
+        run (probe.ListLearning()) |> ignore
+        failwith "accepted a zero learning count"
+    with :? InvalidDataException -> ()
+    run malformed
     printfn "Regression GRV-016: localized rejection passed"
 
 let digit (n: int) = JsonSerializer.Serialize({| kind = "digit"; n = n |})
@@ -134,8 +146,8 @@ let printable (ch: char) =
     elif ch = ' ' then key "space"
     else JsonSerializer.Serialize({| kind = "char"; ch = ch |})
 
-let withServiceThen afterExit test =
-    let start = ProcessStartInfo(exe, $"--test-instance {id}", UseShellExecute = false)
+let withServiceThen stepMs afterExit test =
+    let start = ProcessStartInfo(exe, $"--test-instance {id} {stepMs}", UseShellExecute = false)
     start.Environment["LOCALAPPDATA"] <- folder.FullName
     use service = Process.Start(start)
     try
@@ -172,7 +184,7 @@ let withServiceThen afterExit test =
         service.WaitForExit()
     afterExit service
 
-let withService test = withServiceThen ignore test
+let withService test = withServiceThen 0 ignore test
 
 let committed text back (update: JsonElement) =
     let cursorBack =
@@ -489,11 +501,160 @@ let checkShuangpinRecovery replay press =
            run (client.ReadShuangpin()) = repaired) "reset changed the custom scheme or lost full pinyin defaults"
     printfn "Shuangpin presets, validation, stale writers, custom input and recovery passed"
 
+let shiPage (replay: string -> JsonElement) =
+    (replay "shi").GetProperty("candidates").EnumerateArray()
+    |> Seq.map (fun item -> item.GetProperty("text").GetString())
+    |> Seq.toArray
+
+let checkRank replay expected =
+    let page = shiPage replay
+    check (Array.truncate (Array.length expected) page = expected && not (Array.contains "不在候选中" page))
+          $"expected shi prefix {expected}, got {page}"
+
+let addPin (editor: PinnedViewModel) code word =
+    editor.Code <- code
+    editor.Word <- word
+    check editor.CanAdd $"cannot pin {code} / {word}"
+    editor.AddCommand.Execute(null)
+
+let checkUndo replay press =
+    let words = shiPage replay
+    let undo () =
+        let update = press (key "backspace")
+        passed update
+        check (update.GetProperty("commit").ValueKind = JsonValueKind.Null && update.GetProperty("preedit").GetString() = "") "undo edited host text"
+    press (digit 2) |> committed words[1] 0
+    undo()
+    check ((run (client.ListLearning())).Length = 0) "immediate backspace left a new word learned"
+    checkRank replay words
+    press (digit 2) |> committed words[1] 0
+    checkRank replay [| words[1]; words[0] |]
+    press (key "space") |> committed words[1] 0
+    undo()
+    undo()
+    check (run (client.ListLearning()) = [| { Word = words[1]; Count = 1u } |]) "repeated backspace removed more than one occurrence"
+    words
+
+let checkPins replay (baseWords: string array) =
+    let editor = vm.Pinned
+    let stale = PinnedViewModel(Ipc.Client(pipeName))
+    execute editor.LoadCommand
+    execute stale.LoadCommand
+    check (editor.Ready && editor.Entries.Length = 0 && not editor.CanSave) "initial pinned list"
+    editor.Code <- "Shi"
+    editor.Word <- baseWords[2]
+    check (not editor.CanAdd) "accepted uppercase pin code"
+    editor.Code <- "shi"
+    editor.Word <- String.replicate 17 "\U00020000"
+    check (not editor.CanAdd) "pin length did not count UTF-16 units"
+    addPin editor "shi" baseWords[2]
+    editor.Word <- baseWords[2]
+    check (not editor.CanAdd) "duplicate pin allowed"
+    addPin editor "shi" baseWords[3]
+    addPin editor "shi" "不在候选中"
+    editor.SelectedIndex <- 1
+    editor.MoveUpCommand.Execute(null)
+    check (editor.SelectedIndex = 0 && not editor.CanMoveUp && editor.CanMoveDown) "move-up selection or bounds"
+    execute editor.SaveCommand
+    let first = run (client.ReadPinned())
+    check (first.Revision > 0UL && first.Entries = editor.Entries && not editor.CanSave) "pin save acknowledgement"
+    checkRank replay [| baseWords[3]; baseWords[2]; baseWords[0]; baseWords[1] |]
+    let phrases = run (client.ReadPhrases())
+    let custom = run (client.SavePhrases(phrases.Revision, "shi=2,指定短语"))
+    checkRank replay [| baseWords[3]; "指定短语"; baseWords[2]; baseWords[0]; baseWords[1] |]
+    run (client.SavePhrases(custom.Revision, phrases.Source)) |> ignore
+    addPin stale "shi" baseWords[0]
+    execute stale.SaveCommand
+    check (stale.Status.Contains("其他窗口") && stale.CanSave) "stale pin save lost draft"
+    execute stale.LoadCommand
+    check stale.CanSave "reloaded over unsaved pins without confirmation"
+    execute stale.LoadCommand
+    check (not stale.CanSave && stale.Entries = first.Entries) "confirmed pin reload"
+    try
+        run (client.SavePinned(first.Revision, [| first.Entries[0]; first.Entries[0] |])) |> ignore
+        failwith "service accepted duplicate pin"
+    with Ipc.ServiceRejectedException message -> check (message.Contains("无效")) "wrong duplicate pin rejection"
+    check (run (client.ReadPinned()) = first) "rejected save changed pins"
+    editor.SelectedIndex <- 0
+    editor.MoveDownCommand.Execute(null)
+    check (editor.SelectedIndex = 1 && editor.CanSave) "move-down did not change pin order"
+    execute editor.SaveCommand
+    checkRank replay [| baseWords[2]; baseWords[3]; baseWords[0]; baseWords[1] |]
+
+let checkTraditional replay press learnedWord =
+    let pairs =
+        [ "头发", "頭髮"; "发现", "發現"; "干燥", "乾燥"; "干活", "幹活"
+          "皇后", "皇后"; "后面", "後面"; "面条", "麵條"; "软件", "軟件" ]
+        |> List.mapi (fun i (word, expected) -> "gr" + string (char (int 'a' + i)), word, expected)
+    let phrases = run (client.ReadPhrases())
+    let source = pairs |> List.map (fun (code, word, _) -> $"{code}=1,{word}") |> String.concat "\n"
+    let custom = run (client.SavePhrases(phrases.Revision, source))
+    for code, word, _ in pairs do check (candidateIndex (replay code) word = Some 0) $"simplified {word}"
+    vm.Traditional <- true
+    saveSettings { Ipc.defaults with learn = true; fixed_first = true; traditional = true }
+    for code, _, expected in pairs do
+        let update = replay code
+        check (candidateIndex update expected = Some 0 && update.GetProperty("preedit").GetString() = code) $"traditional {expected}"
+        press (key "space") |> committed expected 0
+    check (run (client.ReadPhrases()) = custom) "display conversion changed phrase storage"
+    run (client.SavePhrases(custom.Revision, phrases.Source)) |> ignore
+    check (candidateIndex (replay "zhongguo") "中國" = Some 0) "dictionary candidate did not convert"
+    press (key "space") |> committed "中國" 0
+    execute vm.ListLearningCommand
+    let china = { Word = "中国"; Count = 1u }
+    let previous = { Word = learnedWord; Count = 1u }
+    check (vm.Learned.Length = 2 && Array.contains china vm.Learned && Array.contains previous vm.Learned) "learned traditional or custom words"
+    vm.LearnedIndex <- Array.findIndex ((=) china) vm.Learned
+    execute vm.DeleteLearningCommand
+    check (vm.Learned = [| previous |] && not vm.CanDeleteLearning && vm.Frequency.Contains("1 个词")) "single deletion did not refresh list and count"
+
+let checkPinRestart replay (words: string array) =
+    execute vm.LoadCommand
+    execute vm.Pinned.LoadCommand
+    check (vm.Traditional && vm.FixedFirst && vm.Learn && not vm.CanSave) "traditional and learning settings lost on restart"
+    check (candidateIndex (replay "zhongguo") "中國" = Some 0) "traditional output lost on restart"
+    check (run (client.ListLearning()) = [| { Word = words[1]; Count = 1u } |]) "deleted word returned or another score was lost"
+    check (vm.Pinned.Entries.Length = 3 && not vm.Pinned.CanSave) "pin list lost on restart"
+    vm.Traditional <- false
+    saveSettings { Ipc.defaults with learn = true; fixed_first = true }
+    check (candidateIndex (replay "zhongguo") "中国" = Some 0) "simplified output not restored"
+    checkRank replay [| words[2]; words[3]; words[0]; words[1] |]
+    vm.FixedFirst <- false
+    saveSettings { Ipc.defaults with learn = true }
+    checkRank replay [| words[2]; words[3]; words[1]; words[0] |]
+
+let checkPinRecovery replay press (words: string array) =
+    let editor = vm.Pinned
+    execute editor.LoadCommand
+    check (editor.CanSave && not editor.Dirty && editor.Status.Contains("回退")) "pin backup recovery not surfaced"
+    checkRank replay [| words[3]; words[2]; words[1]; words[0] |]
+    for _ in 1 .. editor.Entries.Length do
+        editor.SelectedIndex <- 0
+        editor.RemoveCommand.Execute(null)
+    execute editor.SaveCommand
+    let removed = run (client.ReadPinned())
+    check (not removed.Recovered && removed.Entries.Length = 0 && not editor.CanSave) "unpin and repair failed"
+    checkRank replay [| words[1]; words[0] |]
+    execute vm.ListLearningCommand
+    vm.LearnedIndex <- 0
+    execute vm.DeleteLearningCommand
+    checkRank replay words
+    press (digit 2) |> committed words[1] 0
+    // This instance advances its learning clock by 3001 ms per input frame.
+    press (key "backspace") |> passed
+    execute vm.ListLearningCommand
+    check (vm.Learned = [| { Word = words[1]; Count = 1u } |]) "late backspace undid learning"
+    execute vm.ClearCommand
+    check (vm.ConfirmingClear && vm.Learned.Length = 1 && run (client.LearningCount()) = 1) "clear bypassed confirmation"
+    execute vm.ClearCommand
+    check (not vm.ConfirmingClear && vm.Learned.Length = 0 && run (client.LearningCount()) = 0) "cleared list still visible"
+    printfn "Traditional candidates and commits, pin precedence, revision recovery, single deletion and learning undo passed"
+
 try
     checkPipeOwner()
     checkStartup()
     checkReplies()
-    withServiceThen checkExited (fun replay press ->
+    withServiceThen 0 checkExited (fun replay press ->
         execute vm.LoadCommand
         check (vm.Ready && defaultModes()) "view model did not load the default input modes"
         vm.Vertical <- true
@@ -646,8 +807,19 @@ try
         run (client.Save learning) |> ignore
         check (run (client.ClearLearning()) = 0) "clear acknowledgement"
         check (winner replay = "是") "clear did not restore base order")
-    withService (fun replay _ ->
+    let mutable originalShi = [||]
+    withService (fun replay press ->
         check (winner replay = "是" && run (client.LearningCount()) = 0) "cleared score returned"
+        execute vm.LoadCommand
+        originalShi <- checkUndo replay press
+        vm.FixedFirst <- true
+        saveSettings { learning with fixed_first = true }
+        checkPins replay originalShi
+        checkTraditional replay press originalShi[1])
+    withService (fun replay _ -> checkPinRestart replay originalShi)
+    File.WriteAllText(Path.Combine(folder.FullName, "Graver", "pinned-v1.json"), "{")
+    withServiceThen 3001 ignore (fun replay press ->
+        checkPinRecovery replay press originalShi
         let previous = run (client.SavePhrases((run (client.ReadPhrases())).Revision, phrase))
         run (client.SavePhrases(previous.Revision, "grv=1,新版")) |> ignore
         run (client.Save { learning with page_size = 7 }) |> ignore
@@ -656,6 +828,9 @@ try
     File.WriteAllText(Path.Combine(folder.FullName, "Graver", "settings-v1.json"), "{")
     File.WriteAllText(Path.Combine(folder.FullName, "Graver", "phrases-v1.txt"), "bad line")
     withService (fun replay press ->
+        let pins = run (client.ReadPinned())
+        check (not pins.Recovered && pins.Entries.Length = 0) "removed pins returned on restart"
+        checkRank replay originalShi
         let restored, recovered = run (client.Read())
         check (recovered && restored.page_size = 7) "valid settings backup not recovered"
         check (not restored.learn) "recovery silently restored obsolete learning consent"

@@ -225,6 +225,8 @@ pub(super) struct Pinyin {
     pub(super) counts: Option<Arc<Frequencies>>,
     pub(super) fixed_first: bool,
     pub(super) selected_word: Option<String>,
+    pub(super) traditional: bool,
+    pub(super) pins: Arc<crate::PinnedWords>,
 }
 
 impl Default for Pinyin {
@@ -246,6 +248,8 @@ impl Default for Pinyin {
             counts: None,
             fixed_first: false,
             selected_word: None,
+            traditional: false,
+            pins: Arc::default(),
         }
     }
 }
@@ -289,6 +293,25 @@ impl Pinyin {
                 } else {
                     0
                 })
+            });
+        }
+        // Counts preserve the fixed first word. Stable promotion moves only
+        // existing exact words; explicit phrase positions are inserted last.
+        if let Some(words) = self.pins.get(pinyin) {
+            let ranks: std::collections::HashMap<_, _> = words
+                .iter()
+                .enumerate()
+                .map(|(n, w)| (w.as_str(), n))
+                .collect();
+            self.choices.sort_by_cached_key(|choice| {
+                if choice.exact {
+                    ranks
+                        .get(choice.candidate.text.as_str())
+                        .copied()
+                        .unwrap_or(usize::MAX)
+                } else {
+                    usize::MAX
+                }
             });
         }
         if let Some(reading) = reading
@@ -453,7 +476,8 @@ impl Pinyin {
                     KeyKind::Escape => self.reset(),
                     KeyKind::Char(ch @ ('[' | ']')) if self.keys.bracket_select => {
                         if let Some(choice) = self.choices.get(self.active) {
-                            let mut chars = choice.candidate.text.chars();
+                            let rendered = self.render(&choice.candidate.text);
+                            let mut chars = rendered.chars();
                             if let Some(selected) = if ch == '[' {
                                 chars.next()
                             } else {
@@ -556,10 +580,17 @@ impl Pinyin {
             self.counts = None;
         }
         let page = self.active / self.size;
-        let prefix = self.confirmed();
+        let mut prefix = self.confirmed();
+        if self.traditional && !prefix.is_empty() {
+            prefix = self.render(&prefix);
+        }
         Update {
             consumed,
-            commit,
+            commit: if self.traditional {
+                commit.map(|text| self.render(&text))
+            } else {
+                commit
+            },
             commit_cursor_back,
             cursor: prefix.encode_utf16().count() + self.cursor,
             preedit: prefix + &self.code,
@@ -571,8 +602,19 @@ impl Pinyin {
                 .iter()
                 .skip(page * self.size)
                 .take(self.size)
-                .map(|c| c.candidate.clone())
+                .map(|c| Candidate {
+                    text: self.render(&c.candidate.text),
+                    comment: c.candidate.comment.clone(),
+                })
                 .collect(),
+        }
+    }
+
+    fn render(&self, text: &str) -> String {
+        if self.traditional {
+            crate::traditional::convert(text)
+        } else {
+            text.to_owned()
         }
     }
 }
