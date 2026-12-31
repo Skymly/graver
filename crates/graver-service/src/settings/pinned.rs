@@ -53,7 +53,7 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
 }
 
 impl Pinned {
-    fn new(revision: u64, entries: Vec<PinnedEntry>) -> Self {
+    pub(super) fn new(revision: u64, entries: Vec<PinnedEntry>) -> Self {
         let mut book = PinnedWords::new();
         for entry in &entries {
             book.entry(entry.code.clone())
@@ -68,7 +68,7 @@ impl Pinned {
         }
     }
 
-    fn encode(&self) -> io::Result<Vec<u8>> {
+    pub(super) fn encode(&self) -> io::Result<Vec<u8>> {
         let bytes = serde_json::to_vec_pretty(&PinnedFile {
             schema_version: 1,
             revision: self.revision,
@@ -138,11 +138,7 @@ impl Store {
         if revision != previous.revision {
             return Err(ErrorKind::WouldBlock.into());
         }
-        let path = self
-            .path
-            .as_ref()
-            .ok_or(ErrorKind::Unsupported)?
-            .with_file_name(FILE_NAME);
+        let path = self.writable_path()?.with_file_name(FILE_NAME);
         let next = Pinned::new(
             revision.checked_add(1).ok_or(ErrorKind::InvalidData)?,
             entries,

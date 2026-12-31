@@ -34,6 +34,11 @@ were written for Graver, without any external lexicon or network service.
 The independent initial and final fuzzy-pinyin pairs are Graver's own
 phonetic rules. Candidate readings still come from the licensed base above.
 
+The symbol group selections and ordering, Chinese numeral and currency
+rules, arithmetic evaluator, and calendar and clock formatting in
+src/v_mode.rs and src/v_mode/ are original Graver work. No third-party
+symbol table, conversion rules, calculator code or license is involved.
+
 Shuangpin (src/shuangpin.rs)
 
 Graver's syllable inventory and first-key ordering are derived from the

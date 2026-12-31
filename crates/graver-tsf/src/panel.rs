@@ -353,6 +353,14 @@ fn arrange(hwnd: HWND, update: &CompositionUpdate, dpi: u32, max_width: i32) -> 
     if !comment.is_empty() && comment != update.preedit {
         code.extend(format!("    {comment}").encode_utf16());
     }
+    if update.v_mode {
+        let hint = if update.number_select {
+            "    数字选词"
+        } else {
+            "    上下键后数字选词"
+        };
+        code.extend(hint.encode_utf16());
+    }
     let mut width = measure(&code)?
         .saturating_add(px(122))
         .max(px(214))
@@ -372,11 +380,16 @@ fn arrange(hwnd: HWND, update: &CompositionUpdate, dpi: u32, max_width: i32) -> 
             right: x.saturating_add(span),
             bottom: top.saturating_add(row),
         };
+        let number = u8::try_from(index + 1).ok()?;
         labels.push(Label {
             rect,
             text,
             selected: index == update.selected,
-            key: Some(KeyKind::Digit(u8::try_from(index + 1).ok()?)),
+            key: Some(if update.v_mode {
+                KeyKind::Choose(number)
+            } else {
+                KeyKind::Digit(number)
+            }),
         });
         x = rect.right;
         width = width.max(x.saturating_add(px(4))).min(max_width);
@@ -527,6 +540,23 @@ mod tests {
     use std::cell::Cell;
     use std::sync::mpsc::channel;
     use windows::Win32::Foundation::ERROR_CLASS_DOES_NOT_EXIST;
+
+    #[test]
+    fn v_digit_rows_are_clickable_before_keyboard_selection_is_armed() {
+        let panel = Panel::new(|_| {}).unwrap();
+        let mut update = CompositionUpdate {
+            preedit: "v2".into(),
+            v_mode: true,
+            candidates: vec!["①".into(), "②".into()],
+            ..Default::default()
+        };
+        for expected in [KeyKind::Choose(2), KeyKind::Digit(2)] {
+            let layout = arrange(panel.hwnd, &update, 96, 640).unwrap();
+            assert_eq!(layout.labels[1].key, Some(expected));
+            assert!(!unsafe { IsWindowVisible(panel.hwnd) }.as_bool());
+            update.v_mode = false;
+        }
+    }
 
     #[test]
     fn panel_arrows_work_without_physical_page_keys_and_stop_at_edges() {

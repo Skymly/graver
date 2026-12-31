@@ -42,7 +42,7 @@ impl Default for Shuangpin {
 }
 
 impl Shuangpin {
-    fn encode(&self) -> io::Result<Vec<u8>> {
+    pub(super) fn encode(&self) -> io::Result<Vec<u8>> {
         let source = self.scheme.source();
         if source.len() > MAX_SOURCE_BYTES {
             return Err(ErrorKind::InvalidInput.into());
@@ -118,8 +118,7 @@ impl Store {
         if revision != previous.revision {
             return Err(ErrorKind::WouldBlock.into());
         }
-        let settings = self.path.as_ref().ok_or(ErrorKind::Unsupported)?;
-        let path = settings.with_file_name(FILE_NAME);
+        let path = self.writable_path()?.with_file_name(FILE_NAME);
         let next = Shuangpin {
             scheme,
             revision: revision.checked_add(1).ok_or(ErrorKind::InvalidData)?,

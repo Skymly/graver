@@ -8,6 +8,10 @@ type PinnedEntry =
 
 type LearnedEntry = { Word: string; Count: uint32 }
 
+type DictionaryPack =
+    { Name: string; Count: int; Enabled: bool }
+    member this.State = if this.Enabled then "已启用" else "已停用"
+
 module Ipc =
 
     open System
@@ -17,6 +21,7 @@ module Ipc =
     open System.IO.Pipes
     open System.Security.Principal
     open System.Text
+    open System.Text.Encodings.Web
     open System.Text.Json
     open System.Text.RegularExpressions
     open System.Threading
@@ -65,6 +70,17 @@ module Ipc =
            "sougou", "搜狗双拼"; "abc", "智能 ABC" |]
     let shuangpinSchemes = Array.append shuangpinPresets [| "custom", "自定义" |]
     let private schemeLimit = 16 * 1024
+    let configLimit = 512 * 1024
+    let dictionaryLimit = 256 * 1024
+    let packLimit = 32
+
+    // Pipe-only JSON: retain UTF-8 Chinese rather than expanding it to \uXXXX per character.
+    let private pipeJson = JsonSerializerOptions(Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping)
+
+    let validPackName (name: string) =
+        not (String.IsNullOrEmpty(name)) && name.Length <= 48 &&
+        (name.EnumerateRunes() |> Seq.forall (fun r ->
+            Rune.IsLetter(r) || Rune.IsNumber(r) || r.Value = int '_' || r.Value = int '-'))
 
     type FuzzyPairs =
         { z_zh: bool; c_ch: bool; s_sh: bool
@@ -146,7 +162,29 @@ module Ipc =
         | [| "pinned"; "write" |] -> "无法写入固顶候选，请检查本地文件和权限。"
         | [| "learning"; "invalid" |] -> "学习词条无效，请重新读取。"
         | [| "learning"; "storage" |] -> "词频文件损坏或无法写入。请检查本地文件和权限。"
+        | [| "config"; "invalid" |] -> "迁移包版本、格式或配置内容无效。请检查原文件。"
+        | [| "config"; "write" |] -> "无法写入迁移配置，请检查本地文件和权限。"
+        | [| "config"; "too_large" |] -> "迁移包不能超过 512 KiB。"
+        | [| "dictionary"; "invalid" |] -> "词库格式或名称无效，或已达到容量上限。"
+        | [| "dictionary"; "exists" |] -> "已安装同名词库，请更换名称。"
+        | [| "dictionary"; "missing" |] -> "找不到该词库，请重新读取。"
+        | [| "dictionary"; "write" |] -> "无法写入分类词库，请检查本地文件和权限。"
         | _ -> "服务拒绝了请求，请检查配置和写入权限。"
+
+    let checkPackage (source: string) =
+        if isNull source || Encoding.UTF8.GetByteCount(source) > configLimit then
+            raise (ServiceRejectedException(errorText "config:too_large"))
+        use document = JsonDocument.Parse(source)
+        let root = document.RootElement
+        let names = root.EnumerateObject() |> Seq.map (fun field -> field.Name) |> Seq.sort |> Seq.toList
+        if names <> ["custom_shuangpin"; "phrases"; "pinned"; "schema_version"; "settings"] ||
+           root.GetProperty("schema_version").GetInt32() <> 1 ||
+           root.GetProperty("settings").ValueKind <> JsonValueKind.Object ||
+           root.GetProperty("phrases").ValueKind <> JsonValueKind.String ||
+           root.GetProperty("pinned").ValueKind <> JsonValueKind.Array ||
+           root.GetProperty("custom_shuangpin").ValueKind <> JsonValueKind.String then
+            raise (ServiceRejectedException(errorText "config:invalid"))
+        root.GetProperty("settings").GetProperty("learn").GetBoolean()
 
     type Client(pipeName: string) =
         member _.Exchange(request: string, ?timeoutMs: int) = task {
@@ -258,6 +296,47 @@ module Ipc =
         member this.ListLearning() = this.Learned("""{"v":1,"id":1,"op":"list_learning"}""")
         member this.DeleteLearning(word: string) =
             this.Learned(JsonSerializer.Serialize({| op = "delete_learning"; v = 1; id = 1; word = word |}))
+
+        member private this.Config(request, importing) = task {
+            let! root = this.Exchange(request, timeoutMs = 5000)
+            if root.GetProperty("op").GetString() <> "config_package" then raise (InvalidDataException())
+            let source = root.GetProperty("source").GetString()
+            if checkPackage source && importing then raise (InvalidDataException())
+            return source
+        }
+
+        member this.ExportConfig() = this.Config("""{"v":1,"id":1,"op":"export_config"}""", false)
+        member this.ImportConfig(source: string) =
+            if Encoding.UTF8.GetByteCount(source) > configLimit then
+                raise (ServiceRejectedException(errorText "config:too_large"))
+            let request = {| op = "import_config"; v = 1; id = 1; source = source |}
+            this.Config(JsonSerializer.Serialize(request, pipeJson), true)
+
+        member private this.Dictionaries(request) = task {
+            let! root = this.Exchange(request, timeoutMs = 5000)
+            let items = root.GetProperty("entries")
+            if root.GetProperty("op").GetString() <> "dictionaries" || items.GetArrayLength() > packLimit then
+                raise (InvalidDataException())
+            let seen = HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            return
+                [| for item in items.EnumerateArray() do
+                       let name = item.GetProperty("name").GetString()
+                       let count = item.GetProperty("count").GetInt32()
+                       if not (validPackName name && seen.Add(name)) || count < 1 || count > dictionaryLimit / 4 then
+                           raise (InvalidDataException())
+                       yield { Name = name; Count = count; Enabled = item.GetProperty("enabled").GetBoolean() } |]
+        }
+
+        member this.ListDictionaries() = this.Dictionaries("""{"v":1,"id":1,"op":"list_dictionaries"}""")
+        member this.InstallDictionary(name: string, source: string) =
+            if Encoding.UTF8.GetByteCount(source) > dictionaryLimit then
+                raise (ServiceRejectedException "词库文件不能超过 256 KiB。")
+            let request = {| op = "install_dictionary"; v = 1; id = 1; name = name; source = source |}
+            this.Dictionaries(JsonSerializer.Serialize(request, pipeJson))
+        member this.EnableDictionary(name: string, enabled: bool) =
+            this.Dictionaries(JsonSerializer.Serialize({| op = "enable_dictionary"; v = 1; id = 1; name = name; enabled = enabled |}))
+        member this.DeleteDictionary(name: string) =
+            this.Dictionaries(JsonSerializer.Serialize({| op = "delete_dictionary"; v = 1; id = 1; name = name |}))
 
         member private this.Pinned(request) = task {
             let! root = this.Exchange request

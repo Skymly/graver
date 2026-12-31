@@ -9,6 +9,8 @@ use graver_ipc::Settings;
 
 use crate::learning::Learning;
 
+mod dictionaries;
+mod migration;
 mod pinned;
 mod shuangpin;
 pub(crate) use pinned::Pinned;
@@ -20,6 +22,7 @@ pub(crate) struct Store {
     current: RwLock<(Settings, bool)>,
     phrases: RwLock<Phrases>,
     pinned: RwLock<Pinned>,
+    dictionaries: dictionaries::Dictionaries,
     shuangpin: RwLock<Option<Shuangpin>>,
     pub learning: Learning,
     writer: Mutex<()>,
@@ -30,6 +33,13 @@ pub(crate) struct Phrases {
     pub book: Arc<PhraseBook>,
     pub revision: u64,
     pub recovered: bool,
+}
+
+pub(crate) struct CompositionSettings {
+    pub settings: Settings,
+    pub phrases: Arc<PhraseBook>,
+    pub pins: Arc<graver_engine::PinnedWords>,
+    pub layout: Option<Arc<graver_engine::ShuangpinScheme>>,
 }
 
 fn read_phrases(path: &Path) -> io::Result<PhraseBook> {
@@ -74,6 +84,34 @@ pub(super) fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 impl Store {
+    fn writable_path(&self) -> io::Result<&Path> {
+        let path = self.path.as_deref().ok_or(io::ErrorKind::Unsupported)?;
+        if path.with_file_name(migration::JOURNAL).try_exists()? {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(path)
+    }
+
+    pub fn composition(&self) -> CompositionSettings {
+        let guard = self.current.read().unwrap_or_else(|e| e.into_inner());
+        let settings = guard.0;
+        let phrases = self.phrases().book;
+        let pins = self.pinned().book;
+        let layout = if settings.input_mode == graver_ipc::InputMode::Shuangpin
+            && settings.shuangpin_scheme == graver_ipc::SchemeId::Custom
+        {
+            Some(self.shuangpin().scheme)
+        } else {
+            None
+        };
+        CompositionSettings {
+            settings,
+            phrases,
+            pins,
+            layout,
+        }
+    }
+
     #[cfg(test)]
     pub fn configured(settings: Settings) -> Self {
         Self {
@@ -90,7 +128,11 @@ impl Store {
     }
 
     pub(crate) fn load(path: PathBuf) -> Self {
+        let Ok(interrupted) = migration::recover(&path) else {
+            return Self::default();
+        };
         let (mut settings, settings_recovered) = load_or_recover(&path, read);
+        let settings_recovered = settings_recovered || interrupted;
         // An older backup cannot prove that the user still consents to learning.
         if settings_recovered {
             settings.learn = false;
@@ -104,6 +146,7 @@ impl Store {
         Self {
             learning: Learning::open(path.with_file_name("frequency-v1.json")),
             pinned: RwLock::new(pinned::load(&path)),
+            dictionaries: dictionaries::Dictionaries::load(&path),
             shuangpin: RwLock::new(shuangpin::load(&path)),
             path: Some(path),
             current: RwLock::new((settings, settings_recovered)),
@@ -124,9 +167,8 @@ impl Store {
     }
 
     pub fn save_phrases(&self, revision: u64, book: PhraseBook) -> io::Result<Phrases> {
-        let settings = self.path.as_ref().ok_or(io::ErrorKind::Unsupported)?;
-        let path = settings.with_file_name("phrases-v1.txt");
         let _guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        let path = self.writable_path()?.with_file_name("phrases-v1.txt");
         let previous = self.phrases();
         if previous.revision != revision {
             return Err(io::ErrorKind::WouldBlock.into());
@@ -159,9 +201,9 @@ impl Store {
     }
 
     fn persist_settings(&self, settings: Settings) -> io::Result<()> {
-        let path = self.path.as_ref().ok_or(io::ErrorKind::Unsupported)?;
         // Serialize writers, not keystrokes: never hold the snapshot lock across I/O.
         let _guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        let path = self.writable_path()?;
         fs::create_dir_all(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
         let (previous, recovered) = self.snapshot();
         if !recovered && path.exists() {

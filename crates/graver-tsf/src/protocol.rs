@@ -38,6 +38,7 @@ pub enum KeyKind {
     Tab,
     Delete,
     Digit(u8),
+    Choose(u8),
     Other,
 }
 
@@ -86,6 +87,8 @@ pub struct CompositionUpdate {
     pub shuangpin_scheme: &'static str,
     pub traditional: bool,
     pub can_undo_learning: bool,
+    pub v_mode: bool,
+    pub number_select: bool,
 }
 
 impl Default for CompositionUpdate {
@@ -118,6 +121,8 @@ impl Default for CompositionUpdate {
             shuangpin_scheme: "xiaohe",
             traditional: false,
             can_undo_learning: false,
+            v_mode: false,
+            number_select: false,
         }
     }
 }
@@ -272,7 +277,16 @@ pub fn parse_response(payload: &[u8]) -> Result<ClientResponse, ProtocolError> {
                 .into_iter()
                 .find(|name| *name == scheme)
                 .ok_or(ProtocolError::Invalid)?;
+            let v_mode = value.bool_or("v_mode", false)?;
+            let number_select = value.bool_or("number_select", false)?;
+            if (v_mode && (shuangpin || !preedit.starts_with('v')))
+                || (number_select && (!v_mode || candidates.is_empty()))
+            {
+                return Err(ProtocolError::Invalid);
+            }
             Ok(ClientResponse::Update(CompositionUpdate {
+                v_mode,
+                number_select,
                 shuangpin,
                 shuangpin_scheme,
                 traditional: value.bool_or("traditional", false)?,
@@ -331,8 +345,12 @@ fn encode_key_json(id: u64, key: &KeyRequest) -> String {
         KeyKind::PanelPageDown => out.push_str(r#""panel_page_down""#),
         KeyKind::Tab => out.push_str(r#""tab""#),
         KeyKind::Delete => out.push_str(r#""delete""#),
-        KeyKind::Digit(n) => {
-            out.push_str(r#""digit","n":"#);
+        KeyKind::Digit(n) | KeyKind::Choose(n) => {
+            if matches!(key.kind, KeyKind::Choose(_)) {
+                out.push_str(r#""choose","n":"#);
+            } else {
+                out.push_str(r#""digit","n":"#);
+            }
             let _ = write!(out, "{n}");
         }
         KeyKind::Other => out.push_str(r#""other""#),
@@ -767,6 +785,34 @@ mod tests {
                 id: 6,
                 message: "unsupported protocol version 99".into(),
             }
+        );
+    }
+
+    #[test]
+    fn v_mode_select_is_distinct_from_continuing_a_number() {
+        let key = KeyRequest {
+            kind: KeyKind::Choose(2),
+            shift: false,
+            ctrl: false,
+            alt: false,
+        };
+        assert!(encode_key_json(7, &key).contains(r#""kind":"choose","n":2"#));
+        let update = r#"{"op":"update","v":1,"id":5,"preedit":"v1","candidates":[{"text":"、"}],"v_mode":true,"number_select":true,"commit":null,"consumed":true}"#;
+        assert!(matches!(
+            parse_response(update.as_bytes()),
+            Ok(ClientResponse::Update(CompositionUpdate {
+                v_mode: true,
+                number_select: true,
+                ..
+            }))
+        ));
+        assert_eq!(
+            parse_response(
+                update
+                    .replace("\"v_mode\":true", "\"v_mode\":false")
+                    .as_bytes()
+            ),
+            Err(ProtocolError::Invalid)
         );
     }
 

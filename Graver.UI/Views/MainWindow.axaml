@@ -4,14 +4,14 @@
         xmlns:vm="using:Graver.UI.ViewModels"
         xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
         xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
-        mc:Ignorable="d" d:DesignWidth="580" d:DesignHeight="622"
+        mc:Ignorable="d" d:DesignWidth="710" d:DesignHeight="622"
         x:Class="Graver.UI.Views.MainWindow"
         x:DataType="vm:MainWindowViewModel"
         Title="Graver 输入法设置"
-        Width="580"
+        Width="710"
         Height="622"
-        MinWidth="480"
-        MinHeight="360"
+        MinWidth="610"
+        MinHeight="396"
         WindowStartupLocation="CenterScreen"
         FontFamily="Microsoft YaHei UI, Segoe UI">
 
@@ -19,7 +19,7 @@
         <vm:MainWindowViewModel/>
     </Design.DataContext>
 
-    <TabControl x:Name="Sections" Padding="0" Margin="12,0">
+    <TabControl x:Name="Sections" TabStripPlacement="Left" Padding="0" Margin="0,12,12,12" IsEnabled="{Binding Migration.Idle}">
     <TabItem Header="输入与候选">
       <Grid RowDefinitions="*,Auto">
         <ScrollViewer>
@@ -222,6 +222,72 @@
                 <Button Grid.Column="5" Content="保存固顶" Classes="accent" IsEnabled="{Binding Pinned.CanSave}" Command="{Binding Pinned.SaveCommand}"/>
             </Grid>
         </Grid>
+    </TabItem>
+    <TabItem Header="分类词库">
+        <Grid RowDefinitions="Auto,*,Auto,Auto" RowSpacing="10" Margin="12,14,12,12" IsEnabled="{Binding Dictionaries.Idle}">
+            <StackPanel Spacing="8">
+                <TextBlock Classes="section" Text="离线分类词库"/>
+                <TextBlock Classes="muted" Text="适用于全拼和能完整解码的双拼。导入后立即启用，可单独停用或删除。最多安装 32 个词库，每个不超过 256 KiB。"/>
+                <TextBlock Classes="muted" Text="UTF-8 文本，每行用制表符分隔：小写编码、词条、可选的正整数词频。"/>
+                <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8" IsEnabled="{Binding !Dictionaries.ConfirmingDelete}">
+                    <TextBox Text="{Binding Dictionaries.Name, Mode=TwoWay}" PlaceholderText="词库名（留空使用文件名）" AutomationProperties.Name="导入词库名"/>
+                    <Button Grid.Column="1" x:Name="ImportDictionary" Content="选择文件并导入" Classes="accent" IsEnabled="{Binding Dictionaries.CanInstall}"/>
+                </Grid>
+                <TextBlock Classes="muted" Text="名称只可使用文字、数字、下划线或连字符，最多 48 个 UTF-16 单元。"/>
+            </StackPanel>
+            <ListBox Grid.Row="1" ItemsSource="{Binding Dictionaries.Entries}" IsEnabled="{Binding !Dictionaries.ConfirmingDelete}"
+                     SelectedIndex="{Binding Dictionaries.SelectedIndex, Mode=TwoWay}" AutomationProperties.Name="已安装的分类词库">
+                <ListBox.ItemTemplate>
+                    <DataTemplate x:DataType="ui:DictionaryPack">
+                        <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="24">
+                            <TextBlock Text="{Binding Name}" TextWrapping="Wrap"/>
+                            <TextBlock Grid.Column="1" Text="{Binding Count, StringFormat='{}{0} 条'}"/>
+                            <TextBlock Grid.Column="2" Text="{Binding State}"/>
+                        </Grid>
+                    </DataTemplate>
+                </ListBox.ItemTemplate>
+            </ListBox>
+            <TextBlock Grid.Row="2" Text="{Binding Dictionaries.Status}" TextWrapping="Wrap" FontSize="13"/>
+            <Grid Grid.Row="3" ColumnDefinitions="*,Auto,Auto" ColumnSpacing="8" IsVisible="{Binding !Dictionaries.ConfirmingDelete}">
+                <Button Content="重新读取" Command="{Binding Dictionaries.LoadCommand}"/>
+                <Button Grid.Column="1" Content="{Binding Dictionaries.ToggleLabel}" Command="{Binding Dictionaries.ToggleCommand}" IsEnabled="{Binding Dictionaries.CanManage}"/>
+                <Button Grid.Column="2" Content="删除词库" Command="{Binding Dictionaries.DeleteCommand}" IsEnabled="{Binding Dictionaries.CanManage}"/>
+            </Grid>
+            <Grid Grid.Row="3" ColumnDefinitions="*,Auto,Auto" ColumnSpacing="8" IsVisible="{Binding Dictionaries.ConfirmingDelete}">
+                <TextBlock Text="删除所选本地词库？此操作无法撤销。" TextWrapping="Wrap" VerticalAlignment="Center"/>
+                <Button Grid.Column="1" Content="取消" Command="{Binding Dictionaries.CancelCommand}"/>
+                <Button Grid.Column="2" Content="确认删除" Command="{Binding Dictionaries.DeleteCommand}"/>
+            </Grid>
+        </Grid>
+    </TabItem>
+    <TabItem Header="配置迁移">
+        <ScrollViewer>
+            <StackPanel Margin="12,14,12,12" Spacing="14">
+                <TextBlock Classes="section" Text="在设备间迁移配置"/>
+                <TextBlock Classes="muted" Text="迁移包是明文 UTF-8 JSON 文件，最多 512 KiB。包含输入设置、自定义短语、固顶候选和自定义双拼方案。"/>
+                <TextBlock Classes="muted" Text="不包含学习记录、分类词库或登录启动设置。导入后会关闭词频学习，保留本机已有的学习记录和分类词库。"/>
+                <Border Classes="card" IsVisible="{Binding !Migration.Pending}">
+                    <StackPanel Spacing="10">
+                        <TextBlock Text="仅导出已保存的内容。导入前请先处理其他页面的草稿。" TextWrapping="Wrap"/>
+                        <StackPanel Orientation="Horizontal" Spacing="10">
+                            <Button x:Name="ExportConfig" Content="导出配置包"/>
+                            <Button x:Name="ImportConfig" Content="选择配置包…"/>
+                        </StackPanel>
+                    </StackPanel>
+                </Border>
+                <TextBlock Text="{Binding Migration.Status}" TextWrapping="Wrap"/>
+                <Border Classes="card" IsVisible="{Binding Migration.Pending}">
+                    <StackPanel Spacing="12">
+                        <TextBlock Classes="section" Text="确认覆盖本机配置？"/>
+                        <TextBlock Text="输入设置、短语、固顶候选和自定义双拼将全部替换，不会合并。原文件会先备份，词频学习将关闭。" TextWrapping="Wrap"/>
+                        <StackPanel Orientation="Horizontal" Spacing="10">
+                            <Button Content="取消" Command="{Binding Migration.CancelCommand}"/>
+                            <Button Content="确认覆盖并导入" Classes="accent" Command="{Binding Migration.ConfirmCommand}"/>
+                        </StackPanel>
+                    </StackPanel>
+                </Border>
+            </StackPanel>
+        </ScrollViewer>
     </TabItem>
     <TabItem Header="本机服务" IsVisible="{Binding Packaged}">
         <ScrollViewer>

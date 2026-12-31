@@ -73,6 +73,16 @@ type ShuangpinViewModel(client: Ipc.Client) as this =
                 this.Notify()
         }
 
+    member internal this.AcceptRead(result: Ipc.SourceDocument) =
+        loaded <- Some result
+        source <- result.Source
+        discardFor <- None
+        status <-
+            if result.Recovered then "方案损坏，已回退。请核对后重新保存。"
+            elif result.Revision = 0UL then "尚无自定义方案，已载入小鹤双拼作为起点。"
+            else "已读取本机的自定义方案。"
+        this.Notify()
+
     member private this.Replace(scheme) =
         let reloadCustom = scheme = "custom"
         if busy || (not reloadCustom && loaded.IsNone) then Task.CompletedTask
@@ -86,12 +96,8 @@ type ShuangpinViewModel(client: Ipc.Client) as this =
             this.Run(fun () -> task {
                 if reloadCustom then
                     let! result = client.ReadShuangpin()
-                    loaded <- Some result
-                    source <- result.Source
-                    return
-                        if result.Recovered then "方案损坏，已回退。请核对后重新保存。"
-                        elif result.Revision = 0UL then "尚无自定义方案，已载入小鹤双拼作为起点。"
-                        else "已读取本机的自定义方案。"
+                    this.AcceptRead(result)
+                    return status
                 else
                     let! template = client.ReadShuangpin(scheme)
                     // Copying a preset must not silently rebase an older draft.

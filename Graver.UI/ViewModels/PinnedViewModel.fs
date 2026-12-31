@@ -118,6 +118,16 @@ type PinnedViewModel(client: Ipc.Client) as this =
                 next[target] <- entries[selected]
                 this.Edit(next, target)
 
+    member internal this.AcceptRead(result: Ipc.Pinned, saving) =
+        loaded <- Some result
+        discard <- false
+        this.SetEntries(result.Entries, -1)
+        status <-
+            if result.Recovered then "固顶文件损坏，已回退。请核对后重新保存。"
+            elif saving then "已保存固顶，下次组字生效。"
+            else $"已读取 {entries.Length} 项固顶候选。"
+        this.Notify()
+
     member private this.Sync(saving) : Task =
         task {
             if not busy && (not saving || this.CanSave) then
@@ -132,12 +142,7 @@ type PinnedViewModel(client: Ipc.Client) as this =
                         let! result =
                             if saving then client.SavePinned(loaded.Value.Revision, entries)
                             else client.ReadPinned()
-                        loaded <- Some result
-                        this.SetEntries(result.Entries, -1)
-                        status <-
-                            if result.Recovered then "固顶文件损坏，已回退。请核对后重新保存。"
-                            elif saving then "已保存固顶，下次组字生效。"
-                            else $"已读取 {entries.Length} 项固顶候选。"
+                        this.AcceptRead(result, saving)
                     with
                     | Ipc.ServiceRejectedException message -> status <- message
                     | :? TimeoutException | :? OperationCanceledException | :? IO.IOException ->

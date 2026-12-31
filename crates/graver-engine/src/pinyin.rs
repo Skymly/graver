@@ -227,6 +227,8 @@ pub(super) struct Pinyin {
     pub(super) selected_word: Option<String>,
     pub(super) traditional: bool,
     pub(super) pins: Arc<crate::PinnedWords>,
+    pub(super) dictionaries: Arc<crate::DictionaryWords>,
+    pub(super) number_select: bool,
 }
 
 impl Default for Pinyin {
@@ -250,6 +252,8 @@ impl Default for Pinyin {
             selected_word: None,
             traditional: false,
             pins: Arc::default(),
+            dictionaries: Arc::default(),
+            number_select: false,
         }
     }
 }
@@ -261,9 +265,33 @@ impl Pinyin {
         self.fuzzy = FuzzyPairs::retroflex(fuzzy_retroflex);
     }
 
+    pub(super) fn v_mode(&self) -> bool {
+        self.scheme.is_none()
+            && self.segments.is_empty()
+            && self.code.starts_with('v')
+            && self.code[1..]
+                .bytes()
+                .all(|ch| ch.is_ascii_digit() || b".:-+*/()".contains(&ch))
+    }
+
     fn refresh(&mut self) {
         self.singles = false;
+        self.number_select = false;
         self.active = 0;
+        if self.v_mode() {
+            self.choices = crate::v_mode::candidates(&self.code[1..])
+                .into_iter()
+                .map(|text| Choice {
+                    candidate: Candidate {
+                        text,
+                        comment: String::new(),
+                    },
+                    used: self.code.len(),
+                    exact: false,
+                })
+                .collect();
+            return;
+        }
         if self.code.is_empty() || address(&self.code) {
             self.choices.clear();
             return;
@@ -279,6 +307,34 @@ impl Pinyin {
         } else {
             choices(pinyin, self.correct_gn, self.fuzzy)
         };
+        // Rebuild the overlay on every immutable snapshot. Importing a word
+        // does not add it to the built-in dictionary or the learning store.
+        let decoded = reading
+            .as_ref()
+            .filter(|r| r.used() == pinyin.len())
+            .map(|r| r.text.replace('\'', ""));
+        if !self.dictionaries.is_empty() {
+            let lookup = decoded.as_deref().unwrap_or(pinyin);
+            if (self.scheme.is_none() || decoded.is_some())
+                && let Some(words) = self.dictionaries.get(lookup)
+            {
+                let present: std::collections::HashSet<_> =
+                    words.iter().map(String::as_str).collect();
+                self.choices
+                    .retain(|item| !present.contains(item.candidate.text.as_str()));
+                self.choices.splice(
+                    0..0,
+                    words.iter().map(|word| Choice {
+                        candidate: Candidate {
+                            text: word.clone(),
+                            comment: "分类词库".into(),
+                        },
+                        used: pinyin.len(),
+                        exact: false,
+                    }),
+                );
+            }
+        }
         if let Some(counts) = &self.counts
             && !counts.is_empty()
             && self.choices.len() > 1
@@ -314,14 +370,9 @@ impl Pinyin {
                 }
             });
         }
-        if let Some(reading) = reading
-            && reading.used() == pinyin.len()
-        {
-            self.phrases.apply(
-                &reading.text.replace('\'', ""),
-                pinyin.len(),
-                &mut self.choices,
-            );
+        if let Some(expanded) = decoded {
+            self.phrases
+                .apply(&expanded, pinyin.len(), &mut self.choices);
         }
         self.phrases.apply(pinyin, pinyin.len(), &mut self.choices);
         if !suffix.is_empty() {
@@ -428,6 +479,40 @@ impl Pinyin {
         }
     }
 
+    fn v_key(&mut self, key: KeyEvent) -> Option<KeyKind> {
+        use KeyKind::*;
+        let digit = match key.kind {
+            Digit(n @ 0..=9) => Some(n),
+            Char(c @ '0'..='9') => Some(c as u8 - b'0'),
+            _ => None,
+        };
+        if let Some(n) = digit
+            && self.number_select
+            && n != 0
+        {
+            return Some(Choose(n));
+        }
+        let insert = match key.kind {
+            Char(ch @ ('.' | ':' | '-' | '+' | '*' | '/' | '(' | ')')) => Some(ch),
+            _ => digit.map(|n| char::from(b'0' + n)),
+        };
+        if let Some(ch) = insert {
+            // Show one overflow unit as an invalid expression. Never offer a
+            // stale numeric result for an expression the user kept typing.
+            if self.code.len() <= crate::v_mode::MAX_PAYLOAD + 1 && self.cursor > 0 {
+                self.insert(ch);
+            }
+            return None;
+        }
+        let kind = self.keys.resolve(key);
+        match kind {
+            Up | Down | PageUp | PageDown if !self.choices.is_empty() => self.number_select = true,
+            Left | Right => self.number_select = false,
+            _ => {}
+        }
+        Some(kind)
+    }
+
     pub(super) fn handle(&mut self, input: Input) -> Update {
         self.selected_word = None;
         let mut commit = None;
@@ -451,7 +536,10 @@ impl Pinyin {
                     consumed = true;
                 }
             }
-            Input::Key(key) if let Some(ch) = address_char(&self.code, self.cursor, key.kind) => {
+            Input::Key(key)
+                if !self.v_mode()
+                    && let Some(ch) = address_char(&self.code, self.cursor, key.kind) =>
+            {
                 self.insert(ch);
                 consumed = true;
             }
@@ -461,118 +549,138 @@ impl Pinyin {
             }
             Input::Key(key) => {
                 consumed = true;
-                match self.keys.resolve(key) {
-                    KeyKind::Char(ch)
-                        if ch.is_ascii_alphabetic() || (ch == '\'' && self.cursor > 0) =>
-                    {
-                        self.insert(ch);
-                    }
-                    // At the start of an existing code this cannot be a separator.
-                    // Match the literal fallback TSF uses for an accepted key.
-                    KeyKind::Char('\'') => {
-                        commit = Some(format!("{}{}'", self.confirmed(), self.code));
-                        self.reset();
-                    }
-                    KeyKind::Escape => self.reset(),
-                    KeyKind::Char(ch @ ('[' | ']')) if self.keys.bracket_select => {
-                        if let Some(choice) = self.choices.get(self.active) {
-                            let rendered = self.render(&choice.candidate.text);
-                            let mut chars = rendered.chars();
-                            if let Some(selected) = if ch == '[' {
-                                chars.next()
-                            } else {
-                                chars.next_back()
-                            } {
-                                commit = self.confirm(choice.used, selected.to_string());
-                            }
-                        } else {
-                            commit = Some(format!("{}{}{ch}", self.confirmed(), self.code));
+                let v_mode = self.v_mode();
+                let kind = if v_mode {
+                    self.v_key(key)
+                } else {
+                    Some(self.keys.resolve(key))
+                };
+                if let Some(kind) = kind {
+                    match kind {
+                        KeyKind::Left if v_mode && self.cursor == 1 => {}
+                        KeyKind::Backspace if v_mode && self.cursor == 1 => self.reset(),
+                        KeyKind::Space if v_mode && self.choices.is_empty() => {}
+                        KeyKind::Char(ch)
+                            if ch.is_ascii_alphabetic() || (ch == '\'' && self.cursor > 0) =>
+                        {
+                            self.insert(ch);
+                        }
+                        // At the start of an existing code this cannot be a separator.
+                        // Match the literal fallback TSF uses for an accepted key.
+                        KeyKind::Char('\'') => {
+                            commit = Some(format!("{}{}'", self.confirmed(), self.code));
                             self.reset();
                         }
-                    }
-                    KeyKind::Char(ch) if ch.is_ascii_punctuation() || matches!(ch, '《' | '》') =>
-                    {
-                        // An implicit confirmation is not a learning event. A prefix
-                        // choice leaves the rest of the code literal before the mark.
-                        let mut text = self.confirmed();
-                        let mut rest = self.code.as_str();
-                        if let Some(choice) = self.choices.get(self.active) {
-                            text.push_str(&choice.candidate.text);
-                            rest = &rest[choice.used..];
+                        KeyKind::Escape => self.reset(),
+                        KeyKind::Char(ch @ ('[' | ']')) if self.keys.bracket_select => {
+                            if let Some(choice) = self.choices.get(self.active) {
+                                let rendered = self.render(&choice.candidate.text);
+                                let mut chars = rendered.chars();
+                                if let Some(selected) = if ch == '[' {
+                                    chars.next()
+                                } else {
+                                    chars.next_back()
+                                } {
+                                    commit = self.confirm(choice.used, selected.to_string());
+                                }
+                            } else {
+                                commit = Some(format!("{}{}{ch}", self.confirmed(), self.code));
+                                self.reset();
+                            }
                         }
-                        text.push_str(rest);
-                        let (mark, back) = self
-                            .punctuation
-                            .translate(ch)
-                            .unwrap_or_else(|| (ch.into(), 0));
-                        commit = Some(text + &mark);
-                        commit_cursor_back = back;
-                        self.reset();
-                    }
-                    KeyKind::Digit(0) if self.singles => self.refresh(),
-                    KeyKind::Digit(0) if self.mixed() => {}
-                    KeyKind::Digit(0) => {
-                        let mut choices = if let Some(scheme) = &self.scheme {
-                            Reading::decode(scheme, &self.code)
-                                .choices(scheme, &self.code, self.fuzzy, true)
-                        } else {
-                            single_characters(&self.code)
-                        };
-                        let available = self.expansion_budget();
-                        choices.retain(|item| {
-                            item.candidate.text.encode_utf16().count() <= available + item.used
-                        });
-                        if !choices.is_empty() {
-                            self.singles = true;
-                            self.choices = choices;
-                            self.active = 0;
+                        KeyKind::Char(ch)
+                            if ch.is_ascii_punctuation() || matches!(ch, '《' | '》') =>
+                        {
+                            // An implicit confirmation is not a learning event. A prefix
+                            // choice leaves the rest of the code literal before the mark.
+                            let mut text = self.confirmed();
+                            let mut rest = self.code.as_str();
+                            if let Some(choice) = self.choices.get(self.active) {
+                                text.push_str(&choice.candidate.text);
+                                rest = &rest[choice.used..];
+                            }
+                            text.push_str(rest);
+                            let (mark, back) = self
+                                .punctuation
+                                .translate(ch)
+                                .unwrap_or_else(|| (ch.into(), 0));
+                            commit = Some(text + &mark);
+                            commit_cursor_back = back;
+                            self.reset();
                         }
-                    }
-                    KeyKind::Backspace
-                        if !self.segments.is_empty()
-                            && (self.cursor == 0 || (!address(&self.code) && !self.mixed())) =>
-                    {
-                        let (code, _) = self.segments.pop().unwrap();
-                        self.code.insert_str(0, &code);
-                        self.cursor += code.len();
-                        self.refresh();
-                    }
-                    KeyKind::Backspace if self.cursor > 0 => {
-                        self.cursor -= 1;
-                        self.code.remove(self.cursor);
-                        self.refresh();
-                    }
-                    KeyKind::Delete if self.cursor < self.code.len() => {
-                        self.code.remove(self.cursor);
-                        self.refresh();
-                    }
-                    KeyKind::Left => self.cursor = self.cursor.saturating_sub(1),
-                    KeyKind::Right => self.cursor = (self.cursor + 1).min(self.code.len()),
-                    KeyKind::Up => self.active = self.active.saturating_sub(1),
-                    KeyKind::Down => {
-                        self.active = (self.active + 1).min(self.choices.len().saturating_sub(1))
-                    }
-                    KeyKind::PageUp if self.active >= self.size => {
-                        self.active = (self.active / self.size - 1) * self.size
-                    }
-                    KeyKind::PageDown
-                        if (self.active / self.size + 1) * self.size < self.choices.len() =>
-                    {
-                        self.active = (self.active / self.size + 1) * self.size;
-                    }
-                    KeyKind::PageUp | KeyKind::PageDown | KeyKind::Backspace | KeyKind::Delete => {}
-                    KeyKind::Space if !self.choices.is_empty() => commit = self.select(self.active),
-                    KeyKind::Space | KeyKind::Enter => {
-                        commit = Some(self.confirmed() + &self.code);
-                        self.reset();
-                    }
-                    KeyKind::Digit(n @ 1..=9) => {
-                        if usize::from(n) <= self.size {
-                            commit = self
-                                .select(self.active / self.size * self.size + usize::from(n) - 1);
+                        KeyKind::Digit(0) if self.singles => self.refresh(),
+                        KeyKind::Digit(0) if self.mixed() => {}
+                        KeyKind::Digit(0) => {
+                            let mut choices = if let Some(scheme) = &self.scheme {
+                                Reading::decode(scheme, &self.code)
+                                    .choices(scheme, &self.code, self.fuzzy, true)
+                            } else {
+                                single_characters(&self.code)
+                            };
+                            let available = self.expansion_budget();
+                            choices.retain(|item| {
+                                item.candidate.text.encode_utf16().count() <= available + item.used
+                            });
+                            if !choices.is_empty() {
+                                self.singles = true;
+                                self.choices = choices;
+                                self.active = 0;
+                            }
                         }
+                        KeyKind::Backspace
+                            if !self.segments.is_empty()
+                                && (self.cursor == 0
+                                    || (!address(&self.code) && !self.mixed())) =>
+                        {
+                            let (code, _) = self.segments.pop().unwrap();
+                            self.code.insert_str(0, &code);
+                            self.cursor += code.len();
+                            self.refresh();
+                        }
+                        KeyKind::Backspace if self.cursor > 0 => {
+                            self.cursor -= 1;
+                            self.code.remove(self.cursor);
+                            self.refresh();
+                        }
+                        KeyKind::Delete if self.cursor < self.code.len() => {
+                            self.code.remove(self.cursor);
+                            self.refresh();
+                        }
+                        KeyKind::Left => self.cursor = self.cursor.saturating_sub(1),
+                        KeyKind::Right => self.cursor = (self.cursor + 1).min(self.code.len()),
+                        KeyKind::Up => self.active = self.active.saturating_sub(1),
+                        KeyKind::Down => {
+                            self.active =
+                                (self.active + 1).min(self.choices.len().saturating_sub(1))
+                        }
+                        KeyKind::PageUp if self.active >= self.size => {
+                            self.active = (self.active / self.size - 1) * self.size
+                        }
+                        KeyKind::PageDown
+                            if (self.active / self.size + 1) * self.size < self.choices.len() =>
+                        {
+                            self.active = (self.active / self.size + 1) * self.size;
+                        }
+                        KeyKind::PageUp
+                        | KeyKind::PageDown
+                        | KeyKind::Backspace
+                        | KeyKind::Delete => {}
+                        KeyKind::Space if !self.choices.is_empty() => {
+                            commit = self.select(self.active)
+                        }
+                        KeyKind::Space | KeyKind::Enter => {
+                            commit = Some(self.confirmed() + &self.code);
+                            self.reset();
+                        }
+                        KeyKind::Digit(n @ 1..=9) | KeyKind::Choose(n @ 1..=9) => {
+                            if usize::from(n) <= self.size {
+                                commit = self.select(
+                                    self.active / self.size * self.size + usize::from(n) - 1,
+                                );
+                            }
+                        }
+                        _ => consumed = false,
                     }
-                    _ => consumed = false,
                 }
             }
         }

@@ -18,6 +18,8 @@
     <Compile Include="ViewModels\PhrasesViewModel.fs" />
     <Compile Include="ViewModels\PinnedViewModel.fs" />
     <Compile Include="ViewModels\ShuangpinViewModel.fs" />
+    <Compile Include="ViewModels\MigrationViewModel.fs" />
+    <Compile Include="ViewModels\DictionariesViewModel.fs" />
     <Compile Include="ViewModels\MainWindowViewModel.fs" />
     <Compile Include="Views\MainWindow.axaml.fs" />
     <Compile Include="ViewLocator.fs" />

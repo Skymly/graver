@@ -55,6 +55,59 @@ fn dispatch_at(engine: &mut Engine, request: Request, store: &Store, now: Instan
     }
 
     match request {
+        Request::ExportConfig { id, .. } | Request::ImportConfig { id, .. } => {
+            let result = match request {
+                Request::ImportConfig { source, .. } => store.import_config(&source),
+                _ => store.export_config(),
+            };
+            match result {
+                Ok(source) => Response::ConfigPackage {
+                    v: PROTOCOL_VERSION,
+                    id,
+                    source,
+                },
+                Err(message) => Response::Error {
+                    v: PROTOCOL_VERSION,
+                    id,
+                    message: message.into(),
+                },
+            }
+        }
+        Request::ListDictionaries { id, .. }
+        | Request::InstallDictionary { id, .. }
+        | Request::EnableDictionary { id, .. }
+        | Request::DeleteDictionary { id, .. } => {
+            let result = match request {
+                Request::InstallDictionary { name, source, .. } => {
+                    store.install_dictionary(&name, &source)
+                }
+                Request::EnableDictionary { name, enabled, .. } => {
+                    store.enable_dictionary(&name, enabled)
+                }
+                Request::DeleteDictionary { name, .. } => store.delete_dictionary(&name),
+                _ => Ok(()),
+            };
+            if let Err(e) = result {
+                let message = match e.kind() {
+                    std::io::ErrorKind::InvalidInput | std::io::ErrorKind::InvalidData => {
+                        "dictionary:invalid"
+                    }
+                    std::io::ErrorKind::AlreadyExists => "dictionary:exists",
+                    std::io::ErrorKind::NotFound => "dictionary:missing",
+                    _ => "dictionary:write",
+                };
+                return Response::Error {
+                    v: PROTOCOL_VERSION,
+                    id,
+                    message: message.into(),
+                };
+            }
+            Response::Dictionaries {
+                v: PROTOCOL_VERSION,
+                id,
+                entries: store.dictionaries(),
+            }
+        }
         Request::GetPinned { id, .. } | Request::SavePinned { id, .. } => {
             let pinned = if let Request::SavePinned {
                 revision, entries, ..
@@ -246,8 +299,9 @@ fn dispatch_at(engine: &mut Engine, request: Request, store: &Store, now: Instan
             update_response(id, update, store.snapshot().0, engine)
         }
         Request::Key { id, key, .. } => {
-            let (settings, _) = store.snapshot();
-            if engine.preedit().is_empty() {
+            let settings = if engine.preedit().is_empty() {
+                let snapshot = store.composition();
+                let settings = snapshot.settings;
                 if matches!(
                     key.kind,
                     KeyKindMessage::Backspace | KeyKindMessage::UndoLearning
@@ -259,13 +313,14 @@ fn dispatch_at(engine: &mut Engine, request: Request, store: &Store, now: Instan
                     store.learning.undo(&word, token);
                 }
                 engine.set_traditional(settings.traditional);
-                engine.set_pinned(store.pinned().book);
+                engine.set_pinned(snapshot.pins);
+                engine.set_dictionaries(store.dictionary_words());
                 engine.set_punctuation(Punctuation {
                     chinese_punctuation: settings.chinese_punctuation,
                     full_width: settings.full_width,
                     auto_pair_punctuation: settings.auto_pair_punctuation,
                 });
-                engine.set_phrases(store.phrases().book);
+                engine.set_phrases(snapshot.phrases);
                 engine.set_learning(
                     settings.learn.then(|| store.learning.snapshot()),
                     settings.fixed_first,
@@ -276,9 +331,13 @@ fn dispatch_at(engine: &mut Engine, request: Request, store: &Store, now: Instan
                     settings.fuzzy_retroflex,
                 );
                 engine.set_key_bindings(bindings(settings));
-                engine.set_shuangpin((settings.input_mode == InputMode::Shuangpin).then(|| {
-                    preset(settings.shuangpin_scheme).unwrap_or_else(|| store.shuangpin().scheme)
-                }));
+                engine.set_shuangpin(if settings.input_mode == InputMode::Shuangpin {
+                    snapshot
+                        .layout
+                        .or_else(|| preset(settings.shuangpin_scheme))
+                } else {
+                    None
+                });
                 let f = settings.fuzzy;
                 engine.set_fuzzy_pairs(FuzzyPairs {
                     z_zh: f.z_zh || settings.fuzzy_retroflex,
@@ -293,7 +352,10 @@ fn dispatch_at(engine: &mut Engine, request: Request, store: &Store, now: Instan
                     ian_iang: f.ian_iang,
                     uan_uang: f.uan_uang,
                 });
-            }
+                settings
+            } else {
+                store.snapshot().0
+            };
             let update = engine.handle(Input::Key(to_key(key)));
             if let Some(word) = engine.take_selected_word()
                 && store.snapshot().0.learn
@@ -352,6 +414,7 @@ fn to_key(key: KeyMessage) -> KeyEvent {
         KeyKindMessage::Tab => KeyKind::Tab,
         KeyKindMessage::Delete => KeyKind::Delete,
         KeyKindMessage::Digit { n } => KeyKind::Digit(n),
+        KeyKindMessage::Choose { n } => KeyKind::Choose(n),
         KeyKindMessage::Other | KeyKindMessage::UndoLearning => KeyKind::Other,
     };
     KeyEvent {
@@ -403,6 +466,8 @@ fn update_response(id: u64, update: Update, settings: Settings, engine: &Engine)
         shuangpin_scheme,
         traditional: settings.traditional,
         can_undo_learning: engine.can_undo_learning(),
+        v_mode: engine.in_v_mode(),
+        number_select: engine.number_select(),
         candidates: update
             .candidates
             .into_iter()

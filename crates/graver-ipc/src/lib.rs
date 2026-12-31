@@ -40,6 +40,42 @@ pub enum Request {
         v: u32,
         id: u64,
     },
+    ExportConfig {
+        v: u32,
+        id: u64,
+    },
+    ImportConfig {
+        v: u32,
+        id: u64,
+        #[serde(default)]
+        source: String,
+    },
+    ListDictionaries {
+        v: u32,
+        id: u64,
+    },
+    InstallDictionary {
+        v: u32,
+        id: u64,
+        #[serde(default)]
+        name: String,
+        #[serde(default)]
+        source: String,
+    },
+    EnableDictionary {
+        v: u32,
+        id: u64,
+        #[serde(default)]
+        name: String,
+        #[serde(default)]
+        enabled: bool,
+    },
+    DeleteDictionary {
+        v: u32,
+        id: u64,
+        #[serde(default)]
+        name: String,
+    },
     SaveSettings {
         v: u32,
         id: u64,
@@ -126,6 +162,12 @@ impl Request {
             Self::Ping { v, .. }
             | Self::StartPinyin { v, .. }
             | Self::GetSettings { v, .. }
+            | Self::ExportConfig { v, .. }
+            | Self::ImportConfig { v, .. }
+            | Self::ListDictionaries { v, .. }
+            | Self::InstallDictionary { v, .. }
+            | Self::EnableDictionary { v, .. }
+            | Self::DeleteDictionary { v, .. }
             | Self::SaveSettings { v, .. }
             | Self::ResetSettings { v, .. }
             | Self::LearningCount { v, .. }
@@ -149,6 +191,12 @@ impl Request {
             Self::Ping { id, .. }
             | Self::StartPinyin { id, .. }
             | Self::GetSettings { id, .. }
+            | Self::ExportConfig { id, .. }
+            | Self::ImportConfig { id, .. }
+            | Self::ListDictionaries { id, .. }
+            | Self::InstallDictionary { id, .. }
+            | Self::EnableDictionary { id, .. }
+            | Self::DeleteDictionary { id, .. }
             | Self::SaveSettings { id, .. }
             | Self::ResetSettings { id, .. }
             | Self::LearningCount { id, .. }
@@ -166,6 +214,21 @@ impl Request {
             | Self::Key { id, .. } => *id,
         }
     }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DictionaryInfo {
+    pub name: String,
+    pub count: usize,
+    pub enabled: bool,
+}
+
+pub fn valid_dictionary_name(name: &str) -> bool {
+    (1..=48).contains(&name.encode_utf16().count())
+        && name
+            .chars()
+            .all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '-'))
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -364,9 +427,15 @@ pub struct KeyMessage {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum KeyKindMessage {
-    Char { ch: char },
+    Char {
+        ch: char,
+    },
     Backspace,
     UndoLearning,
+    Choose {
+        #[serde(default)]
+        n: u8,
+    },
     Escape,
     Space,
     Enter,
@@ -380,7 +449,9 @@ pub enum KeyKindMessage {
     PanelPageDown,
     Tab,
     Delete,
-    Digit { n: u8 },
+    Digit {
+        n: u8,
+    },
     Other,
 }
 
@@ -394,6 +465,18 @@ pub struct CandidateMessage {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Response {
+    ConfigPackage {
+        v: u32,
+        id: u64,
+        #[serde(default)]
+        source: String,
+    },
+    Dictionaries {
+        v: u32,
+        id: u64,
+        #[serde(default)]
+        entries: Vec<DictionaryInfo>,
+    },
     Pinned {
         v: u32,
         id: u64,
@@ -487,6 +570,10 @@ pub enum Response {
         traditional: bool,
         #[serde(default)]
         can_undo_learning: bool,
+        #[serde(default)]
+        v_mode: bool,
+        #[serde(default)]
+        number_select: bool,
         commit: Option<String>,
         #[serde(default)]
         commit_cursor_back: usize,
@@ -591,6 +678,59 @@ mod tests {
         let response = Response::Pong { v: 1, id: 1 };
         let json = serde_json::to_string(&response).unwrap();
         assert!(json.contains("\"op\":\"pong\""));
+    }
+
+    #[test]
+    fn dictionary_and_config_messages_have_no_arbitrary_paths() {
+        for name in [
+            "",
+            "../file",
+            "x.txt",
+            "one/two",
+            "a:b",
+            "a\\b",
+            "a\n",
+            &"长".repeat(49),
+        ] {
+            assert!(!valid_dictionary_name(name));
+        }
+        for name in ["医学", "engine_2", "A-1", &"长".repeat(48)] {
+            assert!(valid_dictionary_name(name));
+        }
+        let frames = [
+            Request::InstallDictionary {
+                v: 1,
+                id: 1,
+                name: "医学".into(),
+                source: "xue\t穴\t12".into(),
+            },
+            Request::EnableDictionary {
+                v: 1,
+                id: 2,
+                name: "医学".into(),
+                enabled: false,
+            },
+            Request::DeleteDictionary {
+                v: 1,
+                id: 3,
+                name: "医学".into(),
+            },
+            Request::ImportConfig {
+                v: 1,
+                id: 4,
+                source: "{\"schema_version\":1}".into(),
+            },
+            Request::ExportConfig { v: 1, id: 5 },
+            Request::ListDictionaries { v: 1, id: 6 },
+        ];
+        for (index, request) in frames.into_iter().enumerate() {
+            assert_eq!(request.id(), index as u64 + 1);
+            assert_eq!(request.version(), 1);
+            assert_eq!(
+                decode_request(&encode_request(&request).unwrap()[4..]).unwrap(),
+                request
+            );
+        }
     }
 
     #[test]

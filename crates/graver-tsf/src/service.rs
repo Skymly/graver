@@ -248,6 +248,14 @@ impl Shared {
         let mut head = preedit.to_owned();
         for key in self.pending.get().iter().chain(queue.iter()) {
             if let KeyKind::Char(ch) = key.kind {
+                if head.starts_with('v')
+                    && ".:-+*/()".contains(ch)
+                    && head[1..]
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || b".:-+*/()".contains(&b))
+                {
+                    continue;
+                }
                 if active && !address {
                     address = match ch {
                         '@' => true,
@@ -1868,6 +1876,28 @@ mod tests {
         shared.learned_at.set(Some(Instant::now()));
         shared.reset();
         assert!(!shared.take_learning_signal(&back, false));
+    }
+
+    #[test]
+    fn v_operators_keep_in_flight_numeric_keys_active() {
+        for code in ["v(12+3)*4/2", "v2026-12-31", "v123.45", "v12:20"] {
+            let shared = Shared::default();
+            shared
+                .pending
+                .set(Some(map_virtual_key(0x56, false, false, false)));
+            for ch in code[1..].chars() {
+                let key = KeyRequest {
+                    kind: ch
+                        .to_digit(10)
+                        .map_or(KeyKind::Char(ch), |n| KeyKind::Digit(n as u8)),
+                    shift: matches!(ch, ':' | '+' | '(' | ')' | '*'),
+                    ctrl: false,
+                    alt: false,
+                };
+                assert!(shared.enqueue(key));
+                assert!(shared.active.get(), "{code} {ch}");
+            }
+        }
     }
 
     #[test]

@@ -118,6 +118,44 @@ fn replay(session: &mut Session, code: &str) -> graver_tsf::CompositionUpdate {
 }
 
 #[test]
+fn v_tools_cross_the_bounded_handwritten_protocol_with_correct_selection_semantics() {
+    with_session(|client| {
+        for (code, expected) in [
+            ("v10050", "一万零五十"),
+            ("v123.45", "人民币壹佰贰拾叁元肆角伍分"),
+            ("v(12+3)*4/2", "30"),
+            ("v2024.2.29", "2024年2月29日"),
+            ("v2026-12-31", "2026年12月31日"),
+            ("v12:30:05", "12时30分05秒"),
+        ] {
+            let update = replay(client, code);
+            assert!(update.v_mode && !update.number_select);
+            assert_eq!(update.candidates[0], expected);
+            let commit = client.key(key(KeyKind::Space)).unwrap();
+            assert!(!commit.v_mode && !commit.can_undo_learning);
+            assert_eq!(commit.commit.as_deref(), Some(expected));
+        }
+        for code in ["v2025.2.29", "v2026.13.1", "v3/0", "v((1)"] {
+            assert!(replay(client, code).candidates.is_empty());
+            assert!(client.key(key(KeyKind::Escape)).unwrap().preedit.is_empty());
+        }
+        for n in 1..=9 {
+            let code = format!("v{n}");
+            let first = replay(client, &code);
+            let click = client.key(key(KeyKind::Choose(2))).unwrap();
+            assert_eq!(click.commit.as_ref(), Some(&first.candidates[1]));
+            replay(client, &code);
+            let next = client.key(key(KeyKind::PageDown)).unwrap();
+            assert!(next.number_select && next.page == 1);
+            assert_eq!(
+                client.key(key(KeyKind::Digit(1))).unwrap().commit.as_ref(),
+                Some(&next.candidates[0])
+            );
+        }
+    });
+}
+
+#[test]
 fn addresses_and_mixed_case_reach_the_real_service_without_case_folding() {
     with_session(|session| {
         for address in [

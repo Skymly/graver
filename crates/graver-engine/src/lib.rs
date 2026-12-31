@@ -23,10 +23,12 @@ pub mod pinyin_min;
 mod punctuation;
 pub mod shuangpin;
 pub mod traditional;
+pub mod v_mode;
 
 /// Counts for explicitly confirmed entries of the offline dictionary only.
 pub type Frequencies = BTreeMap<String, u32>;
 pub type PinnedWords = BTreeMap<String, Vec<String>>;
+pub type DictionaryWords = BTreeMap<String, Vec<String>>;
 
 const MAX_PREEDIT_UTF16: usize = 512;
 
@@ -60,6 +62,7 @@ pub enum KeyKind {
     Delete,
     /// `1` through `9` select a candidate once a schema provides them.
     Digit(u8),
+    Choose(u8),
     Other,
 }
 
@@ -186,6 +189,22 @@ impl Engine {
         {
             pinyin.pins = pins;
         }
+    }
+
+    pub fn set_dictionaries(&mut self, words: Arc<DictionaryWords>) {
+        if let Some(pinyin) = &mut self.pinyin
+            && self.preedit.is_empty()
+        {
+            pinyin.dictionaries = words;
+        }
+    }
+
+    pub fn in_v_mode(&self) -> bool {
+        self.pinyin.as_ref().is_some_and(|p| p.v_mode())
+    }
+
+    pub fn number_select(&self) -> bool {
+        self.pinyin.as_ref().is_some_and(|p| p.number_select)
     }
 
     /// The storage token distinguishes a word from a later re-learning after

@@ -12,6 +12,8 @@ type MainWindowViewModel(client: Ipc.Client, startService: unit -> Task<unit>) a
     let phrases = PhrasesViewModel(client)
     let pinned = PinnedViewModel(client)
     let shuangpin = ShuangpinViewModel(client)
+    let dictionaries = DictionariesViewModel(client)
+    let migration = MigrationViewModel(client, (fun () -> this.ImportBlock()), (fun () -> this.RefreshImported()))
     let modes = Array.map snd Ipc.inputModes
     let schemes = Array.map snd Ipc.shuangpinSchemes
     let mutable settings = Ipc.defaults
@@ -65,6 +67,8 @@ type MainWindowViewModel(client: Ipc.Client, startService: unit -> Task<unit>) a
     member _.Phrases = phrases
     member _.Pinned = pinned
     member _.Shuangpin = shuangpin
+    member _.Dictionaries = dictionaries
+    member _.Migration = migration
     member _.Ready = not busy && connected && Option.isSome saved
     member _.Idle = not busy
     member this.CanSave = this.Ready && not this.HasBracketConflict && (needsRepair || saved <> Some settings)
@@ -302,6 +306,31 @@ type MainWindowViewModel(client: Ipc.Client, startService: unit -> Task<unit>) a
                      "FuzzyAnAng"; "FuzzyEnEng"; "FuzzyInIng"; "FuzzyIanIang"; "FuzzyUanUang"
                      "ChinesePunctuation"; "FullWidth"; "CanPair"; "AutoPairPunctuation"] do
             this.OnPropertyChanged(name)
+
+    member private this.ImportBlock() =
+        if not (this.Ready && phrases.Idle && pinned.Idle && shuangpin.Idle) then
+            Some "请先连接服务并等待各页面操作完成。"
+        elif saved <> Some settings then Some "「输入与候选」有未保存的设置，请先处理。"
+        elif phrases.Dirty then Some "「自定义短语」有未保存的草稿，请先处理。"
+        elif shuangpin.Dirty then Some "「双拼方案」有未保存的草稿，请先处理。"
+        elif pinned.Dirty || not (String.IsNullOrEmpty(pinned.Word)) then Some "「候选固顶」有未保存的更改，请先处理。"
+        else None
+
+    member private this.RefreshImported() = task {
+        // The package has no local revisions. Fetch every editor's new baseline before publishing any of them.
+        let! value, recovered = client.Read()
+        let! phraseData = client.ReadPhrases()
+        let! schemeData = client.ReadShuangpin()
+        let! pinData = client.ReadPinned()
+        if value.learn || this.ImportBlock().IsSome then raise (InvalidOperationException())
+        this.ConfirmClear(false)
+        this.SetLearned([||])
+        this.Loaded(value, recovered, "已导入配置，词频学习已关闭。", false)
+        phrases.AcceptRead(phraseData)
+        shuangpin.AcceptRead(schemeData)
+        pinned.AcceptRead(pinData, false)
+        this.UpdateState()
+    }
 
     member private this.Run(operation: unit -> Task<Ipc.Settings * bool>, message: string, ?preserveDraft: bool) : Task =
         task {

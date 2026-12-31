@@ -480,6 +480,119 @@ mod tests {
             .unwrap()
     }
 
+    fn roundtrip(client: &mut Pipe, request: Request) -> Response {
+        client
+            .write_all(&encode_request(&request).unwrap(), TIMEOUTS.io)
+            .unwrap();
+        let response = read_response(client).unwrap();
+        let reply = serde_json::to_value(&response).unwrap();
+        assert_eq!(reply["id"], request.id());
+        assert_eq!(reply["v"], request.version());
+        response
+    }
+
+    #[test]
+    fn migration_and_dictionary_updates_have_one_visible_boundary_per_composition() {
+        use graver_ipc::{KeyKindMessage as K, KeyMessage, Settings};
+        let dir = crate::settings::tests::TestDir::new();
+        let store = Store::load(dir.0.join("settings-v1.json"));
+        let settings = Settings {
+            learn: true,
+            page_size: 7,
+            ..Default::default()
+        };
+        store.save(settings).unwrap();
+        let name = unique_pipe_name("offline");
+        let mut pipe = create_pipe(&name).unwrap();
+        let client = wait_client(&name);
+        connect(&mut pipe).unwrap();
+        thread::scope(|scope| {
+            let server = scope.spawn(|| session(&mut pipe, &store, TIMEOUTS));
+            let mut client = client;
+            let mut exchange = |r| roundtrip(&mut client, r);
+            let Response::ConfigPackage { source, .. } =
+                exchange(Request::ExportConfig { v: 1, id: 1 })
+            else {
+                panic!("config export failed")
+            };
+            let original: serde_json::Value = serde_json::from_str(&source).unwrap();
+            assert_eq!(original["settings"]["learn"], true);
+            assert!(original.get("frequency").is_none());
+            let import = |source| Request::ImportConfig {
+                v: 1,
+                id: 2,
+                source,
+            };
+            let mut broken = original.clone();
+            broken["settings"]["page_brackets"] = true.into();
+            assert!(matches!(
+                exchange(import(broken.to_string())),
+                Response::Error { .. }
+            ));
+            assert_eq!(store.snapshot().0, settings);
+            let install = |name: &str, source: &str| Request::InstallDictionary {
+                v: 1,
+                id: 3,
+                name: name.into(),
+                source: source.into(),
+            };
+            assert!(matches!(
+                exchange(install("../other", "nihao\t越界")),
+                Response::Error { .. }
+            ));
+            assert!(
+                matches!(exchange(install("临时","nihao\t在途\nabc\t另一个词\t12")),Response::Dictionaries{entries,..} if entries[0].count==2 && entries[0].enabled)
+            );
+            let Response::ConfigPackage { source, .. } = exchange(import(source)) else {
+                panic!("config import failed")
+            };
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&source).unwrap()["settings"]["learn"],
+                false
+            );
+            assert!(!store.snapshot().0.learn);
+            assert!(
+                matches!(exchange(Request::ListDictionaries{v:1,id:4}),Response::Dictionaries{entries,..} if entries.len()==1)
+            );
+            let key = |kind| Request::Key {
+                v: 1,
+                id: 5,
+                key: KeyMessage {
+                    kind,
+                    shift: false,
+                    ctrl: false,
+                    alt: false,
+                },
+            };
+            exchange(Request::StartPinyin { v: 1, id: 6 });
+            for expected in ["在途", "你好"] {
+                exchange(key(K::Char { ch: 'n' }));
+                if expected == "在途" {
+                    let disabled = Request::EnableDictionary {
+                        v: 1,
+                        id: 7,
+                        name: "临时".into(),
+                        enabled: false,
+                    };
+                    assert!(
+                        matches!(exchange(disabled),Response::Dictionaries{entries,..} if !entries[0].enabled)
+                    );
+                }
+                for ch in "ihao".chars() {
+                    exchange(key(K::Char { ch }));
+                }
+                assert!(
+                    matches!(exchange(key(K::Space)),Response::Update{commit:Some(text),..} if text==expected)
+                );
+            }
+            assert!(
+                matches!(exchange(Request::DeleteDictionary{v:1,id:8,name:"临时".into()}),Response::Dictionaries{entries,..} if entries.is_empty())
+            );
+            drop(client);
+            server.join().unwrap().unwrap();
+        });
+    }
+
     #[test]
     fn ordered_pins_reorder_recover_and_unpin_without_changing_the_dictionary() {
         use graver_ipc::{PinnedEntry, Settings};
@@ -503,12 +616,7 @@ mod tests {
             thread::scope(|scope| {
                 let server = scope.spawn(|| session(&mut pipe, &store, TIMEOUTS));
                 let mut client = client;
-                let mut exchange = |r| {
-                    client
-                        .write_all(&encode_request(&r).unwrap(), TIMEOUTS.io)
-                        .unwrap();
-                    read_response(&mut client).unwrap()
-                };
+                let mut exchange = |r| roundtrip(&mut client, r);
                 let save = |revision, entries| Request::SavePinned {
                     v: 1,
                     id: 2,
@@ -728,11 +836,7 @@ mod tests {
         let name = unique_pipe_name("schemes");
         let server = serve_clients(&name, 1, 1);
         let mut pipe = wait_client(&name);
-        let mut exchange = |request| {
-            pipe.write_all(&encode_request(&request).unwrap(), SHORT.io)
-                .unwrap();
-            read_response(&mut pipe).unwrap()
-        };
+        let mut exchange = |r| roundtrip(&mut pipe, r);
         let read = |scheme| Request::GetShuangpin {
             v: 1,
             id: 1,
@@ -891,11 +995,7 @@ mod tests {
                 ..Default::default()
             },
         };
-        let mut exchange = |request| {
-            pipe.write_all(&encode_request(&request).unwrap(), SHORT.io)
-                .unwrap();
-            read_response(&mut pipe).unwrap()
-        };
+        let mut exchange = |r| roundtrip(&mut pipe, r);
         assert!(
             matches!(exchange(save), Response::Error { id: 1, message, .. }
             if message == "方括号不能同时用于翻页和以词定字。")

@@ -11,6 +11,7 @@ open System.IO
 open System.Security.Principal
 open System.Text
 open System.Text.Json
+open System.Text.Json.Nodes
 open System.Threading
 open System.Threading.Tasks
 open CommunityToolkit.Mvvm.Input
@@ -137,6 +138,10 @@ let checkReplies () =
         failwith "accepted a zero learning count"
     with :? InvalidDataException -> ()
     run malformed
+    respond """{"v":1,"id":1,"op":"dictionaries","entries":[{"name":"bad/name","count":1,"enabled":true}]}""" bad.Dictionaries.LoadCommand
+    check (bad.Dictionaries.Entries.Length = 0 && not (bad.Dictionaries.Status.Contains("bad/name"))) "accepted a malformed dictionary listing"
+    respond """{"v":1,"id":1,"op":"error","message":"dictionary:write:untrusted"}""" bad.Dictionaries.LoadCommand
+    check (bad.Dictionaries.Status = "服务拒绝了请求，请检查配置和写入权限。") "echoed an unknown dictionary error"
     printfn "Regression GRV-016: localized rejection passed"
 
 let digit (n: int) = JsonSerializer.Serialize({| kind = "digit"; n = n |})
@@ -146,9 +151,9 @@ let printable (ch: char) =
     elif ch = ' ' then key "space"
     else JsonSerializer.Serialize({| kind = "char"; ch = ch |})
 
-let withServiceThen stepMs afterExit test =
+let withServiceThen (directory: DirectoryInfo) stepMs afterExit test =
     let start = ProcessStartInfo(exe, $"--test-instance {id} {stepMs}", UseShellExecute = false)
-    start.Environment["LOCALAPPDATA"] <- folder.FullName
+    start.Environment["LOCALAPPDATA"] <- directory.FullName
     use service = Process.Start(start)
     try
         use pipe = run (Ipc.connectPipe pipeName 5000 CancellationToken.None)
@@ -184,7 +189,7 @@ let withServiceThen stepMs afterExit test =
         service.WaitForExit()
     afterExit service
 
-let withService test = withServiceThen 0 ignore test
+let withService test = withServiceThen folder 0 ignore test
 
 let committed text back (update: JsonElement) =
     let cursorBack =
@@ -650,11 +655,227 @@ let checkPinRecovery replay press (words: string array) =
     check (not vm.ConfirmingClear && vm.Learned.Length = 0 && run (client.LearningCount()) = 0) "cleared list still visible"
     printfn "Traditional candidates and commits, pin precedence, revision recovery, single deletion and learning undo passed"
 
+module Offline =
+    let settings = { Ipc.defaults with page_size = 9; vertical = true; shuangpin_scheme = "custom" }
+    let pins = [| { Code = "shi"; Word = "时" } |]
+    let phrases = "grv=1,刻字，Graver\nqyz=1,\"迁移\"\\测试"
+    let stream (text: string) = new MemoryStream(Encoding.UTF8.GetBytes(text))
+    let model () = MainWindowViewModel(client, fun () -> failwith "config migration must not start a service")
+
+    let checkVMode (replay: string -> JsonElement) (press: string -> JsonElement) =
+        for code, first, second in
+            [ "v10050", "一万零五十", "壹万零伍拾"
+              "v123.45", "人民币壹佰贰拾叁元肆角伍分", "壹佰贰拾叁元肆角伍分"
+              "v(12+3)*4/2", "30", "(12+3)*4/2=30"
+              "v2024.2.29", "2024年2月29日", "二〇二四年二月二十九日"
+              "v2026-12-31", "2026年12月31日", "二〇二六年十二月三十一日"
+              "v12:30:05", "12时30分05秒", "十二时三十分零五秒" ] do
+            let page = replay code
+            check (page.GetProperty("preedit").GetString() = code && candidateIndex page first = Some 0 && candidateIndex page second = Some 1)
+                  $"unexpected V-mode candidates for {code}: {page}"
+            press (key "space") |> committed first 0
+        for code in ["v2025.2.29"; "v2026.13.1"; "v1/0"] do
+            check ((replay code).GetProperty("candidates").GetArrayLength() = 0) $"invalid V input accepted: {code}"
+        for index, symbol in Seq.indexed "、①±℃α→─○※" do
+            let code = $"v{index + 1}"
+            let page = replay code
+            check (page.GetProperty("candidates").GetArrayLength() = 9 && candidateIndex page (string symbol) = Some 0) $"symbol group {code}"
+            let next = press (key "page_down")
+            check (next.GetProperty("page").GetInt32() = 1) $"no second page for {code}"
+            let text = next.GetProperty("candidates").[0].GetProperty("text").GetString()
+            if code = "v2" then check (text = "⑩") "numbered symbol order"
+            press (digit 1) |> committed text 0
+        check (run (client.LearningCount()) = 0) "V-mode learned a tool output"
+        run (client.Save { Ipc.defaults with input_mode = "shuangpin" }) |> ignore
+        replay "vsgb" |> ignore
+        press (key "space") |> committed "中国" 0
+        printfn "V-mode numbers, money, arithmetic, dates, times, nine symbol groups and shuangpin passed"
+
+    let exportProfile output replay press =
+        let enabled = { settings with learn = true }
+        run (client.Save enabled) |> ignore
+        checkVMode replay press
+        run (client.Save enabled) |> ignore
+        replay "zhongguo" |> ignore
+        press (key "space") |> committed "中国" 0
+        check (run (client.LearningCount()) = 1) "source learning fixture missing"
+        run (client.InstallDictionary("仅源端", "yuan\t源端专词")) |> ignore
+        run (client.SavePhrases((run (client.ReadPhrases())).Revision, phrases)) |> ignore
+        run (client.SavePinned((run (client.ReadPinned())).Revision, pins)) |> ignore
+        let scheme = run (client.ReadShuangpin())
+        run (client.SaveShuangpin(scheme.Revision, swapInitials scheme.Source)) |> ignore
+        let source = model()
+        execute source.LoadCommand
+        run (source.Migration.ExportTo(output))
+
+    let reject label operation =
+        try
+            operation() |> ignore
+            failwith $"invalid {label} was accepted"
+        with Ipc.ServiceRejectedException _ -> ()
+
+    let checkInvalidPackages (target: MainWindowViewModel) (source: string) =
+        let before = run (client.ExportConfig())
+        let invalid label mutate =
+            let package = JsonNode.Parse(source).AsObject()
+            mutate package
+            reject label (fun () -> run (client.ImportConfig(package.ToJsonString())))
+            check (run (client.ExportConfig()) = before) $"{label} partially replaced the target"
+        invalid "version" (fun root -> root["schema_version"] <- JsonValue.Create(2))
+        invalid "unknown field" (fun root -> root["extra"] <- JsonValue.Create(true))
+        invalid "unknown setting" (fun root -> root["settings"].["extra"] <- JsonValue.Create(true))
+        invalid "phrases" (fun root -> root["phrases"] <- JsonValue.Create("bad line"))
+        invalid "bracket conflict" (fun root -> root["settings"].["page_brackets"] <- JsonValue.Create(true))
+        invalid "custom scheme" (fun root -> root["custom_shuangpin"] <- JsonValue.Create("initial n !"))
+        invalid "duplicate pins" (fun root -> root["pinned"].AsArray().Add(root["pinned"].[0].DeepClone()))
+        // The source fits 512 KiB but default escaping of every Chinese character would exceed the 1 MiB frame.
+        let large = String.replicate (512 * 1024 / 3) "字"
+        reject "large UTF-8 package" (fun () -> run (client.ImportConfig(large)))
+        use oversized = stream (large + "字")
+        run (target.Migration.PrepareImport(oversized))
+        check (not target.Migration.Pending && target.Migration.Status.Contains("512 KiB")) "oversized import reached confirmation"
+        let wire = JsonSerializer.Serialize({| v = 1; id = 1; op = "import_config"; source = source.PadRight(524289) |})
+        reject "oversized package" (fun () -> run (client.Exchange(wire)))
+        check (run (client.ExportConfig()) = before) "size rejection changed the target"
+
+    let exerciseDrafts (target: MainWindowViewModel) source =
+        let before = run (client.ExportConfig())
+        let stage () =
+            use input = stream source
+            run (target.Migration.PrepareImport(input))
+            check (target.Migration.Pending && run (client.ExportConfig()) = before) "package applied before confirmation"
+        stage()
+        target.Migration.CancelCommand.Execute(null)
+        check (not target.Migration.Pending && run (client.ExportConfig()) = before) "cancelled import changed configuration"
+        stage()
+        let blocked () =
+            execute target.Migration.ConfirmCommand
+            check (target.Migration.Pending && run (client.ExportConfig()) = before) "overwrote a dirty editor"
+        target.PageBrackets <- true
+        blocked()
+        check (target.PageBrackets && not target.CanSave) "lost conflicting settings draft"
+        target.PageBrackets <- false
+        let original = target.Phrases.Source
+        target.Phrases.Source <- "draft=1,草稿"
+        blocked()
+        check target.Phrases.Dirty "lost phrase draft"
+        target.Phrases.Source <- original
+        let template = target.Shuangpin.Source
+        target.Shuangpin.Source <- template + "\n# draft"
+        blocked()
+        check target.Shuangpin.Dirty "lost scheme draft"
+        target.Shuangpin.Source <- template
+        addPin target.Pinned "shi" "时"
+        blocked()
+        check target.Pinned.Dirty "lost pin draft"
+        target.Pinned.RemoveCommand.Execute(null)
+        execute target.Migration.ConfirmCommand
+        check (not target.Migration.Pending && target.Ready && not target.CanSave && not target.Learn &&
+               target.Vertical && target.SizeIndex = 6 && target.SchemeIndex = 5 && target.Phrases.Source = phrases &&
+               target.Pinned.Entries = pins && target.Shuangpin.Source = swapInitials template)
+              $"import did not refresh all four editors: {target.Migration.Status}"
+
+    let firstPack = "天文_1"
+    let secondPack = "工具-2"
+    let checkDictionaries (packs: DictionariesViewModel) replay =
+        let install name source =
+            use input = stream source
+            run (packs.InstallFrom(name, input))
+        execute packs.LoadCommand
+        check (packs.Entries.Length = 0) "source dictionaries leaked to target"
+        install firstPack "\uFEFFxingyun\t星云引擎\t9999\r\nxinghe\t星河工具"
+        check (packs.Entries.Length = 1 && packs.Entries[0].Count = 2 && packs.Entries[0].Enabled) "UTF-8 pack not enabled by default"
+        install firstPack "xingyun\t替代内容"
+        check (packs.Status.Contains("同名")) "duplicate dictionary replaced an installed pack"
+        install secondPack "xingyun\t星云助手\t500\nzhongguo\t星云中国\t500"
+        check (candidateIndex (replay "xingyun") "星云引擎" = Some 0) "high frequency dictionary entry was not first"
+        let before = run (client.ListDictionaries())
+        for invalid in ["Xingyun\t星云"; "xingyun\t星云\t0"; "xingyun\t星云\t4294967296"] do
+            reject "dictionary row" (fun () -> run (client.InstallDictionary("错误包", invalid)))
+        install "bad/name" "foo\t非法包名"
+        install "超限" (String.replicate 87382 "字")
+        check (packs.Status.Contains("256 KiB") && run (client.ListDictionaries()) = before) "invalid dictionary changed installed packages"
+        packs.SelectedIndex <- Array.findIndex (fun item -> item.Name = firstPack) packs.Entries
+        execute packs.ToggleCommand
+        let page = replay "xingyun"
+        check (candidateIndex page "星云引擎" = None && candidateIndex page "星云助手" = Some 0) "dictionary disable did not take effect"
+
+    let checkTarget replay press =
+        check (run (client.Read()) = (settings, false)) "imported settings not retained or learning silently enabled"
+        check (run (client.ListLearning()) = [| { Word = "你好"; Count = 1u } |]) "target learning history changed"
+        check ((run (client.ReadPhrases())).Source = phrases && (run (client.ReadPinned())).Entries = pins) "phrases or pins did not transfer"
+        let scheme = run (client.ReadShuangpin("xiaohe"))
+        check ((run (client.ReadShuangpin())).Source = swapInitials scheme.Source) "scheme did not transfer"
+        replay "qyz" |> ignore
+        press (key "space") |> committed "\"迁移\"\\测试" 0
+        checkRank replay [| "时"; "是" |]
+        let page = replay "xingyun"
+        check (candidateIndex page "星云引擎" = None && candidateIndex page "星云助手" = Some 0) "import or restart changed target packs"
+
+    let importProfile directory source replay press =
+        run (client.Save { Ipc.defaults with learn = true; page_size = 3 }) |> ignore
+        replay "nihao" |> ignore
+        press (key "space") |> committed "你好" 0
+        run (client.SavePhrases((run (client.ReadPhrases())).Revision, "old=1,原短语")) |> ignore
+        run (client.SavePinned((run (client.ReadPinned())).Revision, [| { Code = "shi"; Word = "是" } |])) |> ignore
+        let scheme = run (client.ReadShuangpin())
+        run (client.SaveShuangpin(scheme.Revision, scheme.Source)) |> ignore
+        let target = model()
+        for command in [target.LoadCommand; target.Phrases.LoadCommand; target.Shuangpin.LoadCommand; target.Pinned.LoadCommand] do execute command
+        checkDictionaries target.Dictionaries replay
+        let previous =
+            ["settings-v1.json"; "phrases-v1.txt"; "pinned-v1.json"; "shuangpin-v1.json"]
+            |> List.map (fun file ->
+                let path = Path.Combine(directory, "Graver", file)
+                Path.ChangeExtension(path, ".bak"), File.ReadAllBytes(path))
+        checkInvalidPackages target source
+        exerciseDrafts target source
+        for path, bytes in previous do check (File.ReadAllBytes(path) = bytes) $"backup missing previous content: {path}"
+        checkTarget replay press
+
+    let afterRestart replay press =
+        checkTarget replay press
+        run (client.Save { settings with input_mode = "shuangpin" }) |> ignore
+        replay "mihc" |> ignore
+        press (key "space") |> committed "你好" 0
+        check (candidateIndex (replay "vsgo") "星云中国" = Some 0) "decoded shuangpin missed a dictionary entry"
+        press (key "space") |> committed "星云中国" 0
+        run (client.Save settings) |> ignore
+        let packs = (model()).Dictionaries
+        execute packs.LoadCommand
+        check (packs.Entries.Length = 2) "dictionary count after restart"
+        packs.SelectedIndex <- Array.findIndex (fun item -> item.Name = firstPack) packs.Entries
+        check (not packs.Entries[packs.SelectedIndex].Enabled) "disabled pack re-enabled after restart"
+        execute packs.ToggleCommand
+        check (candidateIndex (replay "xingyun") "星云引擎" = Some 0) "re-enabling did not restore entries"
+        press (key "space") |> committed "星云引擎" 0
+        execute packs.DeleteCommand
+        check (packs.ConfirmingDelete && packs.Entries.Length = 2) "dictionary deleted without confirmation"
+        execute packs.DeleteCommand
+        check (packs.Entries.Length = 1 && packs.Entries[0].Name = secondPack) "deleted wrong dictionary"
+
+    let runAll () =
+        let a = folder.CreateSubdirectory("Source")
+        let b = folder.CreateSubdirectory("Target")
+        use output = new MemoryStream()
+        withServiceThen a 0 ignore (exportProfile output)
+        let source = UTF8Encoding(false, true).GetString(output.ToArray())
+        let root = JsonNode.Parse(source).AsObject()
+        check (root.Count = 5 && root["schema_version"].GetValue<int>() = 1 && root["settings"].["learn"].GetValue<bool>()) "invalid migration fixture"
+        withServiceThen b 0 ignore (importProfile b.FullName source)
+        withServiceThen b 0 ignore afterRestart
+        withServiceThen b 0 ignore (fun replay _ ->
+            let entries = run (client.ListDictionaries())
+            check (entries.Length = 1 && entries[0].Name = secondPack && entries[0].Enabled) "deleted pack returned"
+            let page = replay "xingyun"
+            check (candidateIndex page "星云引擎" = None && candidateIndex page "星云助手" = Some 0) "uninstalled entries leaked into base dictionary")
+        printfn "Cross-profile config import, backups, consent, drafts and offline dictionary management passed"
+
 try
     checkPipeOwner()
     checkStartup()
     checkReplies()
-    withServiceThen 0 checkExited (fun replay press ->
+    withServiceThen folder 0 checkExited (fun replay press ->
         execute vm.LoadCommand
         check (vm.Ready && defaultModes()) "view model did not load the default input modes"
         vm.Vertical <- true
@@ -818,7 +1039,7 @@ try
         checkTraditional replay press originalShi[1])
     withService (fun replay _ -> checkPinRestart replay originalShi)
     File.WriteAllText(Path.Combine(folder.FullName, "Graver", "pinned-v1.json"), "{")
-    withServiceThen 3001 ignore (fun replay press ->
+    withServiceThen folder 3001 ignore (fun replay press ->
         checkPinRecovery replay press originalShi
         let previous = run (client.SavePhrases((run (client.ReadPhrases())).Revision, phrase))
         run (client.SavePhrases(previous.Revision, "grv=1,新版")) |> ignore
@@ -841,6 +1062,7 @@ try
         replay "shi" |> ignore
         press (digit 2) |> ignore
         check (run (client.LearningCount()) = 0) "recovered settings recorded personal data")
+    Offline.runAll()
     printfn "Settings, phrases, learning, input, restart and reset passed"
 finally
     folder.Delete(true)
