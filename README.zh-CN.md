@@ -4,9 +4,9 @@
 
 [![CI](https://github.com/Skymly/graver/actions/workflows/check.yml/badge.svg)](https://github.com/Skymly/graver/actions/workflows/check.yml)
 
-Windows 输入法骨架。系统入口和组字引擎用 Rust，设置界面用 F# 和 Avalonia。
+开发中的 Windows 离线拼音输入法。TSF 入口和组字引擎用 Rust，设置界面用 F# 和 Avalonia。
 
-现在不会注册到系统里，也不能在其他程序中输入。文本服务对象可以创建；激活后它保持一条管道连接，把按键交给组字服务。没有注册之前，记事本不会加载它。
+**尚不适合作为日常输入法。** 从 COM 按键接口到候选和编辑的原生 RichEdit 测试已通过；线程局部配置下，系统按键管理器仍拒绝首键。尚未验收系统注册、记事本物理输入。见[验收证据和限制](docs/testing/acceptance.md)。
 
 ## 布局
 
@@ -31,22 +31,26 @@ dotnet build Graver.slnx
 
 ## 试运行
 
-先启动服务，再打开设置窗口，点「探测服务」。
+分别在两个普通权限终端运行，设置窗口自动读取。此操作不安装键盘。
 
 ```powershell
 cargo run -p graver-service
 dotnet run --project Graver.UI
 ```
 
-每个管道连接有自己的组字会话。当前方案 `latin-buffer` 只缓冲字符，空格或回车上屏。按住 Ctrl 或 Alt 的键会交还宿主。管道只授予当前用户，并拒绝远程客户端。
+每个管道连接有自己的组字会话。TSF 选择 `start_pinyin`，旧客户端保留 `latin-buffer`。按住 Ctrl 或 Alt 的键交还宿主。管道只授予当前用户，并拒绝远程客户端。
 
-## 还没做
+设置支持每页 3–9 项、横竖排、平翘舌模糊音、`gn` 纠错和默认关闭的词频学习。自定义短语格式为 `编码=位置,文本`。设置、短语、各自的备份和可选词频以明文存放在 `%LOCALAPPDATA%\Graver`。恢复默认设置不会删除短语和词频。
 
-- 文本服务未注册。`regsvr32` 仍会失败，输入法列表里不会出现 Graver，记事本里还不能输入。
-- 引擎有 `pinyin-min`，但文本服务仍用 `latin-buffer`。设置窗口没有改接新方案。还不能在记事本里输入中文。
-- 没有五笔，也没有词库文件。
-- 没有 32 位 DLL。注册进系统时，32 位和 64 位 DLL 必须使用同一个 CLSID。
-- 没有候选窗、安装器和方案编辑器。候选仍留在协议里，这一阶段不显示。
+## 开发包
+
+```powershell
+rustup target add i686-pc-windows-msvc
+.\tools\package-dev.ps1
+dotnet fsi tools/settings-test.fsx
+```
+
+在 x64 Windows 上生成未签名的 `target\Graver-dev-*.zip`，包含运行时、设置、服务、x64/x86 DLL 和[词库声明](crates/graver-engine/data/NOTICE.txt)。解压后打开 `app\Graver.UI.exe` → 本机服务 → 启动并连接。登录启动需主动开启。另在测试机按[开发包说明](tools/package-readme.md)以管理员权限注册或注销。尚无签名安装器、原地升级，也未全面对齐 QQ 拼音，见[功能矩阵](docs/product/feature-parity.md)。
 
 ## 不要做的事
 

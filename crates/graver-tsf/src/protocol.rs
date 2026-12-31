@@ -29,6 +29,9 @@ pub enum KeyKind {
     Right,
     Up,
     Down,
+    PageUp,
+    PageDown,
+    Delete,
     Digit(u8),
     Other,
 }
@@ -44,19 +47,25 @@ pub struct KeyRequest {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClientRequest {
     Ping { id: u64 },
+    StartPinyin { id: u64 },
     Reset { id: u64 },
     Deactivate { id: u64 },
     Key { id: u64, key: KeyRequest },
 }
 
-/// Composition fields the text service acts on. Candidates stay on the wire
-/// and are accepted, but this stage does not display them.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CompositionUpdate {
     pub id: u64,
     pub preedit: String,
     pub commit: Option<String>,
     pub consumed: bool,
+    pub candidates: Vec<String>,
+    pub comments: Vec<String>,
+    pub selected: usize,
+    pub page: usize,
+    pub pages: usize,
+    pub cursor: usize,
+    pub vertical: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,6 +91,7 @@ pub fn encode_frame(payload: &[u8]) -> Result<Vec<u8>, ProtocolError> {
 pub fn encode_request_json(request: &ClientRequest) -> Vec<u8> {
     let json = match *request {
         ClientRequest::Ping { id } => format!(r#"{{"op":"ping","v":1,"id":{id}}}"#),
+        ClientRequest::StartPinyin { id } => format!(r#"{{"op":"start_pinyin","v":1,"id":{id}}}"#),
         ClientRequest::Reset { id } => format!(r#"{{"op":"reset","v":1,"id":{id}}}"#),
         ClientRequest::Deactivate { id } => format!(r#"{{"op":"deactivate","v":1,"id":{id}}}"#),
         ClientRequest::Key { id, key } => encode_key_json(id, &key),
@@ -109,15 +119,70 @@ pub fn parse_response(payload: &[u8]) -> Result<ClientResponse, ProtocolError> {
             message: value.field("message")?.as_str()?.to_owned(),
         }),
         "update" => {
-            // Parse candidates so a malformed list is a protocol error, then drop them.
-            let _candidates = value.field("candidates")?.as_array()?;
+            let items = value.field("candidates")?.as_array()?;
+            if items.len() > 9 {
+                return Err(ProtocolError::Invalid);
+            }
+            let candidates = items
+                .iter()
+                .map(|item| {
+                    let text = item.field("text")?.as_str()?;
+                    if text.is_empty() || text.len() > 1024 || text.chars().any(char::is_control) {
+                        return Err(ProtocolError::Invalid);
+                    }
+                    Ok(text.to_owned())
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let comments = items
+                .iter()
+                .map(|item| {
+                    let comment = item.field("comment").map_or(Ok(""), Json::as_str)?;
+                    if comment.len() > 256 || comment.chars().any(char::is_control) {
+                        return Err(ProtocolError::Invalid);
+                    }
+                    Ok(comment.to_owned())
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let preedit = value.field("preedit")?.as_str()?.to_owned();
+            let length = preedit.encode_utf16().count();
+            let cursor = value.number_or("cursor", length)?;
+            let selected = value.number_or("selected", 0)?;
+            let page = value.number_or("page", 0)?;
+            let pages = value.number_or("pages", usize::from(!items.is_empty()))?;
+            if length > 512
+                || cursor > length
+                || selected >= items.len().max(1)
+                || page >= pages.max(1)
+                || pages > 1000
+                || (items.is_empty() != (pages == 0))
+                || preedit
+                    .encode_utf16()
+                    .nth(cursor)
+                    .is_some_and(|u| (0xdc00..=0xdfff).contains(&u))
+            {
+                return Err(ProtocolError::Invalid);
+            }
             let commit = match value.field("commit")? {
                 Json::Null => None,
                 other => Some(other.as_str()?.to_owned()),
             };
+            if preedit.chars().any(char::is_control)
+                || commit.as_deref().is_some_and(|s| {
+                    !preedit.is_empty() || s.len() > 2048 || s.chars().any(char::is_control)
+                })
+            {
+                return Err(ProtocolError::Invalid);
+            }
             Ok(ClientResponse::Update(CompositionUpdate {
                 id,
-                preedit: value.field("preedit")?.as_str()?.to_owned(),
+                preedit,
+                cursor,
+                vertical: value.field("vertical").map_or(Ok(false), Json::as_bool)?,
+                selected,
+                page,
+                pages,
+                candidates,
+                comments,
                 commit,
                 consumed: value.field("consumed")?.as_bool()?,
             }))
@@ -141,6 +206,9 @@ fn encode_key_json(id: u64, key: &KeyRequest) -> String {
         KeyKind::Right => out.push_str(r#""right""#),
         KeyKind::Up => out.push_str(r#""up""#),
         KeyKind::Down => out.push_str(r#""down""#),
+        KeyKind::PageUp => out.push_str(r#""page_up""#),
+        KeyKind::PageDown => out.push_str(r#""page_down""#),
+        KeyKind::Delete => out.push_str(r#""delete""#),
         KeyKind::Digit(n) => {
             out.push_str(r#""digit","n":"#);
             let _ = write!(out, "{n}");
@@ -192,6 +260,13 @@ enum Json {
 }
 
 impl Json {
+    fn number_or(&self, name: &str, default: usize) -> Result<usize, ProtocolError> {
+        match self.field(name) {
+            Ok(v) => usize::try_from(v.as_u64()?).map_err(|_| ProtocolError::Invalid),
+            Err(_) => Ok(default),
+        }
+    }
+
     fn field(&self, name: &str) -> Result<&Json, ProtocolError> {
         match self {
             Self::Object(fields) => fields
@@ -281,11 +356,10 @@ impl<'a> Parser<'a> {
             self.skip();
             self.expect(':')?;
             let value = self.value(depth + 1)?;
-            if let Some(slot) = fields.iter_mut().find(|(name, _)| *name == key) {
-                slot.1 = value;
-            } else {
-                fields.push((key, value));
+            if fields.len() >= 32 || fields.iter().any(|(name, _)| *name == key) {
+                return Err(ProtocolError::Invalid);
             }
+            fields.push((key, value));
             self.skip();
             match self.peek() {
                 Some(',') => self.i += 1,
@@ -308,6 +382,9 @@ impl<'a> Parser<'a> {
             return Ok(Json::Array(items));
         }
         loop {
+            if items.len() == 9 {
+                return Err(ProtocolError::Invalid);
+            }
             items.push(self.value(depth + 1)?);
             self.skip();
             match self.peek() {
@@ -383,7 +460,7 @@ impl<'a> Parser<'a> {
         while matches!(self.peek(), Some('0'..='9')) {
             self.i += 1;
         }
-        if self.i == start {
+        if self.i == start || (self.i > start + 1 && self.text.as_bytes()[start] == b'0') {
             return Err(ProtocolError::Invalid);
         }
         self.text[start..self.i]
@@ -497,7 +574,7 @@ mod tests {
     }
 
     #[test]
-    fn golden_responses_parse_without_displaying_candidates() {
+    fn golden_responses_preserve_candidates() {
         assert_eq!(
             parse_response(br#"{"op":"pong","v":1,"id":1}"#).unwrap(),
             ClientResponse::Pong { id: 1 }
@@ -512,6 +589,8 @@ mod tests {
                 preedit: "a".into(),
                 commit: None,
                 consumed: true,
+                cursor: 1,
+                ..Default::default()
             })
         );
         assert_eq!(
@@ -524,6 +603,10 @@ mod tests {
                 preedit: String::new(),
                 commit: Some("ni".into()),
                 consumed: true,
+                candidates: vec!["ni".into()],
+                comments: vec![String::new()],
+                pages: 1,
+                ..Default::default()
             })
         );
         assert_eq!(

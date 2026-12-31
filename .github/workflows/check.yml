@@ -14,7 +14,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.98.1
         with:
           components: rustfmt, clippy
-          targets: x86_64-pc-windows-msvc
+          targets: x86_64-pc-windows-msvc,i686-pc-windows-msvc
       - uses: actions/setup-dotnet@v5
         with:
           global-json-file: global.json
@@ -22,3 +22,7 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
       - run: dotnet build .\Graver.slnx
+      - run: cargo build --locked --release -p graver-service -p graver-tsf
+      - run: cargo build --locked --release -p graver-tsf --target i686-pc-windows-msvc
+      - run: dotnet fsi tools/settings-test.fsx
+      - run: python tools/parity.py

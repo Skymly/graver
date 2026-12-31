@@ -6,6 +6,7 @@
 //! the text service returns the key instead of widening this ACL.
 
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
@@ -17,7 +18,9 @@ use windows::{
             ERROR_BROKEN_PIPE, ERROR_NO_DATA, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED,
             HANDLE,
         },
-        Storage::FileSystem::{PIPE_ACCESS_DUPLEX, ReadFile, WriteFile},
+        Storage::FileSystem::{
+            FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
+        },
         System::Pipes::{
             ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
             PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
@@ -26,18 +29,24 @@ use windows::{
     core::{Error, HRESULT, PCWSTR},
 };
 
-use crate::{ServiceError, dispatch, security::CurrentUserPipeSecurity};
+use crate::{
+    ServiceError, dispatch::dispatch_with, security::CurrentUserPipeSecurity, settings::Store,
+};
 
 pub fn serve_pipe(name: &str) -> Result<(), ServiceError> {
+    let mut listener = create_pipe(name)?;
+    let settings = Arc::new(Store::local());
     eprintln!("Graver service listening on {name}");
     loop {
-        let pipe = create_pipe(name)?;
-        connect(&pipe)?;
+        connect(&listener)?;
+        let pipe = std::mem::replace(&mut listener, new_instance(name, false)?);
+        let settings = Arc::clone(&settings);
         thread::spawn(move || {
-            if let Err(err) = session(pipe)
+            if let Err(err) = session(pipe, &settings)
                 && !matches!(err, ServiceError::Disconnected)
             {
-                eprintln!("graver-service: {err}");
+                // Protocol errors may contain part of an untrusted input frame.
+                eprintln!("graver-service: client session ended unexpectedly");
             }
         });
     }
@@ -47,10 +56,10 @@ pub fn serve_pipe_once(name: &str, ready: &AtomicBool) -> Result<(), ServiceErro
     let pipe = create_pipe(name)?;
     ready.store(true, Ordering::SeqCst);
     connect(&pipe)?;
-    session(pipe)
+    session(pipe, &Store::default())
 }
 
-fn session(pipe: OwnedHandle) -> Result<(), ServiceError> {
+fn session(pipe: OwnedHandle, settings: &Store) -> Result<(), ServiceError> {
     let mut engine = Engine::new();
     let mut decoder = FrameDecoder::new();
     let mut buf = [0u8; 4096];
@@ -63,7 +72,7 @@ fn session(pipe: OwnedHandle) -> Result<(), ServiceError> {
         };
         for payload in decoder.push(&buf[..read])? {
             let request = decode_request(&payload)?;
-            let response = dispatch(&mut engine, request);
+            let response = dispatch_with(&mut engine, request, settings);
             match write_all(&pipe, &encode_response(&response)?) {
                 Ok(()) => {}
                 Err(ServiceError::Disconnected) => return Ok(()),
@@ -80,6 +89,10 @@ fn session(pipe: OwnedHandle) -> Result<(), ServiceError> {
 /// Production pipe constructor. [`serve_pipe`] and [`serve_pipe_once`] are the
 /// only listeners, and both call this function. There is no null-descriptor path.
 fn create_pipe(name: &str) -> Result<OwnedHandle, ServiceError> {
+    new_instance(name, true)
+}
+
+fn new_instance(name: &str, first: bool) -> Result<OwnedHandle, ServiceError> {
     let mut security = CurrentUserPipeSecurity::for_current_user()?;
     let wide = wide_null(name);
     let attributes = security.attributes();
@@ -88,7 +101,11 @@ fn create_pipe(name: &str) -> Result<OwnedHandle, ServiceError> {
     let handle = unsafe {
         CreateNamedPipeW(
             PCWSTR(wide.as_ptr()),
-            PIPE_ACCESS_DUPLEX,
+            if first {
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE
+            } else {
+                PIPE_ACCESS_DUPLEX
+            },
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
             PIPE_UNLIMITED_INSTANCES,
             64 * 1024,

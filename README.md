@@ -4,9 +4,9 @@
 
 [![CI](https://github.com/Skymly/graver/actions/workflows/check.yml/badge.svg)](https://github.com/Skymly/graver/actions/workflows/check.yml)
 
-Windows IME skeleton. The system entrypoint and composition engine are written in Rust, while the settings UI uses F# and Avalonia.
+Offline Pinyin IME for Windows, in development. Rust provides the TSF front end and composition engine. Settings use F# and Avalonia.
 
-It does not register into the OS or accept text input in other applications yet. The text service object can be instantiated; once activated, it maintains a pipe connection and forwards keystrokes to the composition service. Until registered, Notepad will not load it.
+**Not ready for everyday use.** The native RichEdit check passes from the COM key sink through candidate selection and editing. With a thread-local profile the system keystroke manager still rejects the first key. System registration and physical typing in Notepad are unverified. [Evidence and limitations](docs/testing/acceptance.md).
 
 ## Layout
 
@@ -31,22 +31,26 @@ dotnet build Graver.slnx
 
 ## Smoke Run
 
-Start the service first, then launch the settings window and click **Probe Service** (探测服务).
+Use separate non-elevated terminals. Settings load automatically. This does not install a keyboard.
 
 ```powershell
 cargo run -p graver-service
 dotnet run --project Graver.UI
 ```
 
-Each pipe connection maintains its own composition session. The current `latin-buffer` scheme only buffers characters and commits on Space or Enter. Keystrokes held with `Ctrl` or `Alt` are passed back to the host. The pipe grants access only to the current user and rejects remote clients.
+Each connection has its own composition. TSF selects `start_pinyin`; older clients keep `latin-buffer`. `Ctrl` and `Alt` combinations pass through. The pipe is restricted to the current user and rejects remote clients.
 
-## Not Implemented Yet
+Settings control 3–9 candidates, orientation, fuzzy initials, `gn` correction and optional frequency learning (off by default). Custom phrases use `code=rank,text`. Settings, phrases, their backups and optional word counts are local plaintext in `%LOCALAPPDATA%\Graver`. Resetting settings does not delete phrases or counts.
 
-- Text service is not registered. `regsvr32` still fails, Graver does not appear in the input method list, and Notepad cannot type with it yet.
-- The engine has `pinyin-min`, but the text service still uses `latin-buffer` and the settings window does not switch schemes yet (Chinese input in Notepad is not ready).
-- No Wubi scheme or dictionary files yet.
-- No 32-bit DLL yet. When registering with Windows, 32-bit and 64-bit DLLs must share the exact same CLSID.
-- No candidate window, installer, or scheme editor yet. Candidates remain in the protocol only and are not rendered at this stage.
+## Test Bundle
+
+```powershell
+rustup target add i686-pc-windows-msvc
+.\tools\package-dev.ps1
+dotnet fsi tools/settings-test.fsx
+```
+
+On x64 Windows the unsigned `target\Graver-dev-*.zip` includes the runtime, settings, service, x64/x86 DLLs and [dictionary notice](crates/graver-engine/data/NOTICE.txt). Extract it and open `app\Graver.UI.exe` → 本机服务 → 启动并连接. Login startup is opt-in. [Registration and removal](tools/package-readme.md) are separate administrator steps on a test machine. There is no signed installer, in-place upgrade or full QQ Pinyin parity. See the [feature matrix](docs/product/feature-parity.md).
 
 ## Do Not
 

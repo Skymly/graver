@@ -25,6 +25,14 @@ fn run() -> Result<(), ServiceError> {
             serve_stream(&mut Engine::new(), stdin.lock(), stdout.lock())
         }
         Some("--pipe") | None => serve_pipe(PIPE_NAME),
+        Some("--test-instance") => {
+            let id = std::env::args()
+                .nth(2)
+                .and_then(|s| s.parse::<u32>().ok())
+                .ok_or(std::io::ErrorKind::InvalidInput)
+                .map_err(std::io::Error::from)?;
+            serve_pipe(&format!(r"{PIPE_NAME}.Test.{id}"))
+        }
         Some(other) => {
             eprintln!("unknown argument: {other}");
             print_help();
@@ -43,8 +51,8 @@ Usage:
   graver-service --stdio    Read the same frames from stdin
   graver-service --help
 
-Each connection has its own composition session. The current schema only
-buffers characters. This process does not register an input method.
+Each connection has its own composition session. Send start_pinyin for
+offline Chinese input. Legacy sessions buffer characters.
 ",
         version = env!("CARGO_PKG_VERSION"),
         pipe = PIPE_NAME

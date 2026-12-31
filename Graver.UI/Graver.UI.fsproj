@@ -13,7 +13,9 @@
 
   <ItemGroup>
     <Compile Include="Ipc.fs" />
+    <Compile Include="LocalService.fs" />
     <Compile Include="ViewModels\ViewModelBase.fs" />
+    <Compile Include="ViewModels\PhrasesViewModel.fs" />
     <Compile Include="ViewModels\MainWindowViewModel.fs" />
     <Compile Include="Views\MainWindow.axaml.fs" />
     <Compile Include="ViewLocator.fs" />

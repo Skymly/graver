@@ -1,9 +1,7 @@
-//! Class factory for the unregistered text service.
-//!
-//! `DllGetClassObject` can create the in-process object. Registration stays
-//! unimplemented, so `regsvr32` fails and Graver is not advertised to Windows.
+//! Apartment-threaded text service class factory.
 
 use core::ffi::c_void;
+use std::sync::atomic::Ordering;
 
 use windows::{
     Win32::{
@@ -17,7 +15,9 @@ use windows::{
 use crate::service::TextService;
 
 #[implement(IClassFactory)]
-pub(crate) struct ClassFactory;
+pub(crate) struct ClassFactory {
+    _lease: crate::ModuleLease,
+}
 
 impl IClassFactory_Impl for ClassFactory_Impl {
     fn CreateInstance(
@@ -50,13 +50,23 @@ impl IClassFactory_Impl for ClassFactory_Impl {
         }
     }
 
-    fn LockServer(&self, _flock: windows_core::BOOL) -> windows_core::Result<()> {
+    fn LockServer(&self, flock: windows_core::BOOL) -> windows_core::Result<()> {
+        if flock.as_bool() {
+            crate::LOCKS.fetch_add(1, Ordering::SeqCst);
+        } else {
+            crate::LOCKS
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .map_err(|_| windows::Win32::Foundation::E_UNEXPECTED)?;
+        }
         Ok(())
     }
 }
 
 pub(crate) fn class_object(riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
-    let factory: IClassFactory = ClassFactory.into();
+    let factory: IClassFactory = ClassFactory {
+        _lease: crate::ModuleLease::new(),
+    }
+    .into();
     // SAFETY: `ppv` is non-null. `riid` is non-null. Both are checked by the caller.
     let hr = unsafe { factory.query(riid, ppv) };
     if hr.is_err() {

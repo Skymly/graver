@@ -5,8 +5,10 @@
 //! crate into the host application.
 
 mod dispatch;
+mod learning;
 mod pipe;
 mod security;
+mod settings;
 mod stdio;
 
 pub use dispatch::dispatch;

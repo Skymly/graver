@@ -40,8 +40,7 @@ pub fn decide_key(modifiers: KeyModifiers, outcome: Result<CompositionUpdate, ()
 }
 
 /// Predict whether `OnTestKeyDown` should eat the key without mutating the
-/// service session. This matches the current latin-buffer rules so a test
-/// key and the following key agree. The response from [`decide_key`] remains
+/// service session. The response from [`decide_key`] remains
 /// authoritative once the key is sent.
 pub fn preview_eaten(
     session_open: bool,
@@ -54,9 +53,11 @@ pub fn preview_eaten(
     }
     match kind {
         PreviewKey::Char => true,
-        PreviewKey::Backspace | PreviewKey::Escape | PreviewKey::Space | PreviewKey::Enter => {
-            !preedit_empty
-        }
+        PreviewKey::Backspace
+        | PreviewKey::Escape
+        | PreviewKey::Space
+        | PreviewKey::Enter
+        | PreviewKey::Editing => !preedit_empty,
         PreviewKey::Other => false,
     }
 }
@@ -68,6 +69,7 @@ pub enum PreviewKey {
     Escape,
     Space,
     Enter,
+    Editing,
     Other,
 }
 
@@ -81,6 +83,7 @@ mod tests {
             preedit: preedit.to_owned(),
             commit: commit.map(str::to_owned),
             consumed,
+            ..Default::default()
         }
     }
 

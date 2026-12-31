@@ -19,7 +19,7 @@ use windows::{
         },
         System::{
             IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED},
-            Pipes::WaitNamedPipeW,
+            Pipes::{PeekNamedPipe, WaitNamedPipeW},
             Threading::{CreateEventW, WaitForSingleObject},
         },
     },
@@ -71,12 +71,32 @@ impl Session {
         })
     }
 
+    pub(super) fn peer_connected(&self) -> bool {
+        // The idle handle is overlapped. A zero-byte peek neither waits for
+        // a reply nor consumes a frame, and reports a broken pipe immediately.
+        self.handle.as_ref().is_some_and(|handle| unsafe {
+            PeekNamedPipe(raw(handle), None, 0, None, None, None).is_ok()
+        })
+    }
+
     pub fn ping(&mut self) -> Result<(), ClientError> {
         let id = self.allocate_id();
         match self.roundtrip(ClientRequest::Ping { id })? {
             ClientResponse::Pong { .. } => Ok(()),
             ClientResponse::Error { message, .. } => Err(ClientError::Rejected(message)),
             ClientResponse::Update(_) => Err(ClientError::Protocol(ProtocolError::Invalid)),
+        }
+    }
+
+    pub fn start_pinyin(&mut self) -> Result<(), ClientError> {
+        let id = self.allocate_id();
+        match self.roundtrip(ClientRequest::StartPinyin { id })? {
+            ClientResponse::Update(update)
+                if update.preedit.is_empty() && update.commit.is_none() =>
+            {
+                Ok(())
+            }
+            _ => Err(ClientError::Protocol(ProtocolError::Invalid)),
         }
     }
 
@@ -119,7 +139,22 @@ impl Session {
                 return Err(err);
             }
         };
-        match protocol::parse_response(&payload) {
+        let expected = match request {
+            ClientRequest::Ping { id }
+            | ClientRequest::StartPinyin { id }
+            | ClientRequest::Key { id, .. }
+            | ClientRequest::Deactivate { id }
+            | ClientRequest::Reset { id } => id,
+        };
+        match protocol::parse_response(&payload).and_then(|response| {
+            let id = match &response {
+                ClientResponse::Pong { id } | ClientResponse::Error { id, .. } => *id,
+                ClientResponse::Update(update) => update.id,
+            };
+            (id == expected)
+                .then_some(response)
+                .ok_or(ProtocolError::Invalid)
+        }) {
             Ok(response) => Ok(response),
             Err(err) => {
                 self.handle = None;
@@ -243,16 +278,17 @@ fn finish_io(
         Ok(()) => transferred(handle, overlapped),
         Err(err) if is_win32(&err, ERROR_IO_PENDING.0) => {
             let wait = unsafe { WaitForSingleObject(raw_owned(event), IO_TIMEOUT_MS) };
-            if wait == WAIT_TIMEOUT {
+            if wait != WAIT_OBJECT_0 {
                 // SAFETY: cancel the pending operation on this handle, then wait
                 // until the kernel releases `overlapped` before returning.
                 unsafe {
                     let _ = CancelIoEx(raw(handle), Some(overlapped));
-                    let _ = WaitForSingleObject(raw_owned(event), 5_000);
+                    let mut count = 0;
+                    let _ = GetOverlappedResult(raw(handle), overlapped, &mut count, true);
                 }
-                return Err(ClientError::Timeout);
-            }
-            if wait != WAIT_OBJECT_0 {
+                if wait == WAIT_TIMEOUT {
+                    return Err(ClientError::Timeout);
+                }
                 return Err(ClientError::Windows(format!("wait failed: {}", wait.0)));
             }
             transferred(handle, overlapped)
