@@ -69,6 +69,16 @@ type MainWindowViewModel(client: Ipc.Client, startService: unit -> Task<unit>) a
     member this.FuzzyRetroflex
         with get() = settings.fuzzy_retroflex
         and set value = this.Change({settings with fuzzy_retroflex = value}, "FuzzyRetroflex")
+    member this.ChinesePunctuation
+        with get() = settings.chinese_punctuation
+        and set value = this.Change({settings with chinese_punctuation = value}, "ChinesePunctuation")
+    member this.FullWidth
+        with get() = settings.full_width
+        and set value = this.Change({settings with full_width = value}, "FullWidth")
+    member _.CanPair = settings.chinese_punctuation || settings.full_width
+    member this.AutoPairPunctuation
+        with get() = settings.auto_pair_punctuation
+        and set value = this.Change({settings with auto_pair_punctuation = value}, "AutoPairPunctuation")
     member this.Learn
         with get() = settings.learn
         and set value = this.Change({settings with learn = value}, "Learn")
@@ -82,6 +92,7 @@ type MainWindowViewModel(client: Ipc.Client, startService: unit -> Task<unit>) a
             settings <- value
             status <- if this.CanSave then "有未保存的更改" else "与已保存设置一致"
             this.OnPropertyChanged(name)
+            if name = "FullWidth" || name = "ChinesePunctuation" then this.OnPropertyChanged("CanPair")
             this.OnPropertyChanged("Status")
             this.OnPropertyChanged("CanSave")
             this.OnPropertyChanged("CanStart")
@@ -136,7 +147,8 @@ type MainWindowViewModel(client: Ipc.Client, startService: unit -> Task<unit>) a
             if recovered then "配置损坏，已回退并关闭词频学习。请检查并重新保存。"
             elif keep && settings <> value then "已重新连接，保留了未保存的更改。请核对后保存。"
             else message
-        for name in ["SizeIndex"; "Vertical"; "CorrectGn"; "FuzzyRetroflex"; "Learn"; "FixedFirst"] do
+        for name in ["SizeIndex"; "Vertical"; "CorrectGn"; "FuzzyRetroflex"; "Learn"; "FixedFirst"
+                     "ChinesePunctuation"; "FullWidth"; "CanPair"; "AutoPairPunctuation"] do
             this.OnPropertyChanged(name)
 
     member private this.Run(operation: unit -> Task<Ipc.Settings * bool>, message: string, ?preserveDraft: bool) : Task =

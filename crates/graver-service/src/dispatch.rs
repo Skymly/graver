@@ -1,5 +1,5 @@
 use crate::settings::{Phrases, Store};
-use graver_engine::{Engine, Input, KeyEvent, KeyKind, Modifiers, PhraseBook, Update};
+use graver_engine::{Engine, Input, KeyEvent, KeyKind, Modifiers, PhraseBook, Punctuation, Update};
 use graver_ipc::{
     CandidateMessage, KeyKindMessage, KeyMessage, PROTOCOL_VERSION, Request, Response, Settings,
 };
@@ -84,18 +84,23 @@ pub(crate) fn dispatch_with(engine: &mut Engine, request: Request, store: &Store
         }
         Request::StartPinyin { id, .. } => {
             *engine = Engine::pinyin();
-            update_response(id, &engine.handle(Input::Reset))
+            update_response(id, engine.handle(Input::Reset), store.snapshot().0)
         }
         Request::Ping { id, .. } => Response::Pong {
             v: PROTOCOL_VERSION,
             id,
         },
         Request::Reset { id, .. } | Request::Deactivate { id, .. } => {
-            update_response(id, &engine.handle(Input::Reset))
+            update_response(id, engine.handle(Input::Reset), store.snapshot().0)
         }
         Request::Key { id, key, .. } => {
             let (settings, _) = store.snapshot();
             if engine.preedit().is_empty() {
+                engine.set_punctuation(Punctuation {
+                    chinese_punctuation: settings.chinese_punctuation,
+                    full_width: settings.full_width,
+                    auto_pair_punctuation: settings.auto_pair_punctuation,
+                });
                 engine.set_phrases(store.phrases().book);
                 engine.set_learning(
                     settings.learn.then(|| store.learning.snapshot()),
@@ -107,16 +112,13 @@ pub(crate) fn dispatch_with(engine: &mut Engine, request: Request, store: &Store
                     settings.fuzzy_retroflex,
                 );
             }
-            let mut response = update_response(id, &engine.handle(Input::Key(to_key(key))));
+            let update = engine.handle(Input::Key(to_key(key)));
             if let Some(word) = engine.take_selected_word()
                 && store.snapshot().0.learn
             {
                 store.learning.record(word);
             }
-            if let Response::Update { vertical, .. } = &mut response {
-                *vertical = settings.vertical;
-            }
-            response
+            update_response(id, update, settings)
         }
     }
 }
@@ -158,25 +160,29 @@ fn to_key(key: KeyMessage) -> KeyEvent {
     }
 }
 
-fn update_response(id: u64, update: &Update) -> Response {
+fn update_response(id: u64, update: Update, settings: Settings) -> Response {
     Response::Update {
         v: PROTOCOL_VERSION,
         id,
-        preedit: update.preedit.clone(),
+        preedit: update.preedit,
         selected: update.selected,
         page: update.page,
         pages: update.pages,
         cursor: update.cursor,
-        vertical: false,
+        vertical: settings.vertical,
+        chinese_punctuation: settings.chinese_punctuation,
+        full_width: settings.full_width,
+        auto_pair_punctuation: settings.auto_pair_punctuation,
         candidates: update
             .candidates
-            .iter()
+            .into_iter()
             .map(|candidate| CandidateMessage {
-                text: candidate.text.clone(),
-                comment: candidate.comment.clone(),
+                text: candidate.text,
+                comment: candidate.comment,
             })
             .collect(),
-        commit: update.commit.clone(),
+        commit: update.commit,
+        commit_cursor_back: update.commit_cursor_back,
         consumed: update.consumed,
     }
 }
@@ -197,6 +203,34 @@ mod tests {
                 alt: false,
             },
         }
+    }
+
+    #[test]
+    fn punctuation_settings_cannot_convert_a_legacy_buffer() {
+        let store = Store::configured(Settings {
+            full_width: true,
+            auto_pair_punctuation: true,
+            ..Settings::default()
+        });
+        let mut engine = Engine::new();
+        for (i, ch) in "ab.(".chars().enumerate() {
+            let reply = dispatch_with(&mut engine, character(i as u64 + 1, ch), &store);
+            assert!(matches!(
+                reply,
+                Response::Update {
+                    commit: None,
+                    commit_cursor_back: 0,
+                    consumed: true,
+                    ..
+                }
+            ));
+        }
+        assert_eq!(engine.preedit(), "ab.(");
+        dispatch_with(&mut engine, Request::StartPinyin { v: 1, id: 5 }, &store);
+        let reply = dispatch_with(&mut engine, character(6, '('), &store);
+        assert!(matches!(reply, Response::Update {
+            commit: Some(text), commit_cursor_back: 1, ..
+        } if text == "（）"));
     }
 
     #[test]

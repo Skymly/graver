@@ -21,6 +21,7 @@ let check condition message = if not condition then failwith message
 let run (work: Threading.Tasks.Task<'T>) = work.GetAwaiter().GetResult()
 let wait (work: Threading.Tasks.ValueTask) = work.AsTask().GetAwaiter().GetResult()
 let expected = { Ipc.defaults with page_size = 3; vertical = true; correct_gn = true; fuzzy_retroflex = true }
+let wide = { expected with chinese_punctuation = false; full_width = true; auto_pair_punctuation = true }
 let phrase = "grv=1,刻字，Graver"
 let id = Environment.ProcessId
 let pipeName = $"{Ipc.pipeName()}.Test.{id}"
@@ -83,9 +84,13 @@ let checkExited (child: Process) =
     with LocalService.StartupException text -> check (text.Contains("提前退出")) "did not notice early exit"
     printfn "Regression GRV-011: early exit passed"
 
-let checkErrors () =
-    let name = pipeName + ".Invalid"
-    let bad = MainWindowViewModel(Ipc.Client(name), fun () -> Task.FromResult(()))
+let checkReplies () =
+    let name = pipeName + ".Replies"
+    let probe = Ipc.Client(name)
+    let legacy = replyOnce name 0 """{"v":1,"id":1,"op":"settings","recovered":false,"settings":{"page_size":3,"vertical":true,"correct_gn":true,"fuzzy_retroflex":true,"learn":false,"fixed_first":false}}"""
+    check (run (probe.Read()) = (expected, false)) "legacy settings did not inherit punctuation defaults"
+    run legacy
+    let bad = MainWindowViewModel(probe, fun () -> Task.FromResult(()))
     let respond json command =
         let server = replyOnce name 0 json
         execute command
@@ -100,13 +105,23 @@ let checkErrors () =
     check (bad.Phrases.Status.StartsWith("第 7 行")) "lost localized service rejection"
     printfn "Regression GRV-016: localized rejection passed"
 
+let digit (n: int) = JsonSerializer.Serialize({| kind = "digit"; n = n |})
+let key (kind: string) = JsonSerializer.Serialize({| kind = kind |})
+let printable (ch: char) =
+    if Char.IsAsciiDigit(ch) then digit (int ch - int '0')
+    elif ch = ' ' then key "space"
+    else JsonSerializer.Serialize({| kind = "char"; ch = ch |})
+
 let withServiceThen afterExit test =
     let start = ProcessStartInfo(exe, $"--test-instance {id}", UseShellExecute = false)
     start.Environment["LOCALAPPDATA"] <- folder.FullName
     use service = Process.Start(start)
     try
         use pipe = run (Ipc.connectPipe pipeName 5000 CancellationToken.None)
-        let send (data: string) =
+        let mutable id = 0
+        let send (op: string) (fields: string) =
+            id <- id + 1
+            let data = sprintf """{"op":"%s","v":1,"id":%d%s}""" op id fields
             use timeout = new CancellationTokenSource(3000)
             let header = Array.zeroCreate<byte> 4
             let bytes = Encoding.UTF8.GetBytes(data)
@@ -119,14 +134,17 @@ let withServiceThen afterExit test =
             let body = Array.zeroCreate<byte> n
             pipe.ReadExactlyAsync(Memory body, timeout.Token) |> wait
             use reply = JsonDocument.Parse(ReadOnlyMemory<byte> body)
-            reply.RootElement.Clone()
+            let root = reply.RootElement
+            check (root.GetProperty("v").GetInt32() = 1 && root.GetProperty("id").GetInt32() = id &&
+                   root.GetProperty("op").GetString() = "update") $"unexpected reply to {op} #{id}: {root}"
+            root.Clone()
+        let press payload = send "key" (",\"key\":" + payload)
         let replay (code: string) =
-            let reset = send """{"op":"reset","v":1,"id":2}"""
-            (reset, code) ||> Seq.fold (fun _ ch ->
-                send (sprintf """{"op":"key","v":1,"id":3,"key":{"kind":"char","ch":"%c"}}""" ch))
-        let activated = send """{"op":"start_pinyin","v":1,"id":1}"""
-        check (activated.GetProperty("op").GetString() = "update") "start pinyin"
-        test replay (fun kind -> send (sprintf """{"op":"key","v":1,"id":4,"key":{%s}}""" kind))
+            let reset = send "reset" ""
+            (reset, code) ||> Seq.fold (fun _ ch -> press (printable ch))
+        let activated = send "start_pinyin" ""
+        check (activated.GetProperty("preedit").GetString() = "" && activated.GetProperty("commit").ValueKind = JsonValueKind.Null) "start pinyin"
+        test replay press
     finally
         if not service.HasExited then service.Kill()
         service.WaitForExit()
@@ -134,8 +152,38 @@ let withServiceThen afterExit test =
 
 let withService test = withServiceThen ignore test
 
-let digit n = sprintf "\"kind\":\"digit\",\"n\":%d" n
-let key kind = sprintf "\"kind\":\"%s\"" kind
+let committed text back (update: JsonElement) =
+    let cursorBack =
+        match update.TryGetProperty("commit_cursor_back") with
+        | true, value -> value.GetInt32()
+        | false, _ -> 0
+    check (update.GetProperty("consumed").GetBoolean() && update.GetProperty("commit").GetString() = text && cursorBack = back)
+          $"expected commit '{text}' with cursor back {back}: {update}"
+
+let passed (update: JsonElement) =
+    check (not (update.GetProperty("consumed").GetBoolean())) $"expected pass-through: {update}"
+
+let verifyPunctuation replay press =
+    replay "nihao." |> committed "你好。" 0
+    replay "(" |> committed "（" 0
+    replay "\\" |> committed "、" 0
+    replay "\"" |> committed "“" 0
+    for ch in "nihao" do press (printable ch) |> ignore
+    press (key "space") |> committed "你好" 0
+    press (printable '"') |> committed "”" 0
+    replay "3" |> passed
+    press (printable '.') |> committed "." 0
+    press (digit 1) |> passed
+    press (digit 4) |> passed
+    press (printable ':') |> committed ":" 0
+
+let defaultModes () = vm.ChinesePunctuation && not vm.FullWidth && not vm.AutoPairPunctuation
+
+let saveSettings settings =
+    check vm.CanSave "setting change not detected"
+    execute vm.SaveCommand
+    check (vm.Ready && not vm.CanSave && run (client.Read()) = (settings, false)) $"settings not applied: {settings}"
+
 let verify (replay: string -> JsonElement) (settings: Ipc.Settings) =
     let response = replay "shi"
     check (response.GetProperty("candidates").GetArrayLength() = settings.page_size) "candidate count"
@@ -149,14 +197,15 @@ let verify (replay: string -> JsonElement) (settings: Ipc.Settings) =
 try
     checkPipeOwner()
     checkStartup()
-    checkErrors()
+    checkReplies()
     withServiceThen checkExited (fun replay press ->
         execute vm.LoadCommand
-        check vm.Ready "view model did not load the isolated service"
+        check (vm.Ready && defaultModes()) "view model did not load the default input modes"
         vm.Vertical <- true
         check vm.CanSave "draft not detected"
         check (run (client.Read()) = (Ipc.defaults, false)) "initial settings"
         verify replay Ipc.defaults
+        verifyPunctuation replay press
         replay "shi" |> ignore
         press (digit 2) |> ignore
         check (run (client.LearningCount()) = 0) "learning must be opt-in"
@@ -182,17 +231,49 @@ try
         verifyRejected initial.Revision "grv=1,stale"
         verifyRejected saved.Revision (phrase + "\ngrV=2,error")
         let first = (replay "grv").GetProperty("candidates").[0]
-        check (first.GetProperty("text").GetString() = "刻字，Graver") "custom rank was not applied")
+        check (first.GetProperty("text").GetString() = "刻字，Graver") "custom rank was not applied"
+        execute vm.LoadCommand
+        vm.FullWidth <- true
+        saveSettings { expected with full_width = true }
+        replay "" |> ignore
+        for ch in ' ' .. '~' do
+            let full = if ch = ' ' then '\u3000' else char (int ch + 0xFEE0)
+            press (printable ch) |> committed (string full) 0
+        vm.FullWidth <- false
+        vm.AutoPairPunctuation <- true
+        saveSettings { expected with auto_pair_punctuation = true }
+        replay "(" |> committed "（）" 1
+        vm.ChinesePunctuation <- false
+        check (not vm.CanPair) "pairing must not intercept plain ASCII"
+        saveSettings { wide with full_width = false }
+        replay "." |> passed
+        replay "(" |> passed
+        vm.FullWidth <- true
+        check vm.CanPair "full-width pairing should be available"
+        saveSettings wide
+        vm.FullWidth <- false
+        vm.ChinesePunctuation <- true
+        vm.AutoPairPunctuation <- false
+        vm.SizeIndex <- 2)
     execute vm.SaveCommand
-    check (vm.CanStart && not vm.CanSave && vm.Vertical) "disconnect locked out recovery or discarded edits"
-    withService (fun replay _ ->
+    check (vm.CanStart && not vm.CanSave && vm.Vertical && defaultModes()) "disconnect locked out recovery or discarded edits"
+    withService (fun replay press ->
         execute vm.StartCommand
-        check (vm.Ready && not vm.CanStart && vm.Vertical && vm.SizeIndex = 2 && vm.CanSave) "reconnect overwrote draft"
+        check (vm.Ready && not vm.CanStart && vm.Vertical && vm.SizeIndex = 2 && defaultModes() && vm.CanSave) "reconnect overwrote draft"
         printfn "Regression GRV-010: disconnect and reconnect with draft passed"
-        check (run (client.Read()) = (expected, false)) "settings lost on restart"
+        check (run (client.Read()) = (wide, false)) "settings lost on restart"
+        execute vm.LoadCommand
+        check (vm.Ready && not vm.CanSave && not vm.ChinesePunctuation && vm.FullWidth && vm.AutoPairPunctuation) "mode reload"
+        replay "7" |> committed "７" 0
+        vm.FullWidth <- false
+        saveSettings { wide with full_width = false }
         verify replay expected
-        check (run (client.Reset()) = (Ipc.defaults, false)) "reset acknowledgement"
+        vm.FullWidth <- true
+        saveSettings wide
+        execute vm.ResetCommand
+        check (vm.Ready && not vm.CanSave && defaultModes() && run (client.Read()) = (Ipc.defaults, false)) "reset acknowledgement"
         verify replay Ipc.defaults
+        verifyPunctuation replay press
         let loaded = run (client.ReadPhrases())
         check (loaded.Source = phrase) "restart or settings reset changed phrases"
         check ((replay "grv").GetProperty("candidates").[0].GetProperty("text").GetString() = "刻字，Graver") "phrase lost after restart"
@@ -201,6 +282,7 @@ try
     let winner (replay: string -> JsonElement) =
         (replay "shi").GetProperty("candidates").[0].GetProperty("text").GetString()
     withService (fun replay press ->
+        check (run (client.Read()) = (Ipc.defaults, false)) "reset settings lost on restart"
         verify replay Ipc.defaults
         check ((run (client.ReadPhrases())).Source = "") "deleted phrase reappeared"
         run (client.Save learning) |> ignore

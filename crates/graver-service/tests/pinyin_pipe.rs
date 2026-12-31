@@ -1,6 +1,6 @@
 use graver_service::serve_pipe_once;
 use graver_tsf::{KeyKind, KeyRequest, Session};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -38,7 +38,7 @@ fn tsf_client_talks_to_real_pinyin_service() {
 fn apostrophe_at_cursor_zero_commits_and_clears_the_remote_session() {
     with_session(|session| {
         let mut send = |kind| session.key(key(kind)).unwrap();
-        assert!(!send(KeyKind::Char('\'')).consumed);
+        assert_eq!(send(KeyKind::Char('\'')).commit.as_deref(), Some("‘"));
         assert_eq!(send(KeyKind::Char('a')).preedit, "a");
         assert_eq!(send(KeyKind::Left).cursor, 0);
         let end = send(KeyKind::Char('\''));
@@ -46,6 +46,54 @@ fn apostrophe_at_cursor_zero_commits_and_clears_the_remote_session() {
         assert_eq!(next.preedit, "i");
         assert!(end.consumed && end.preedit.is_empty());
         assert_eq!(end.commit.as_deref(), Some("a'"));
+    });
+}
+
+#[test]
+fn quote_state_is_per_connection_and_shortcuts_cannot_toggle_it() {
+    with_session(|first| {
+        let quote = key(KeyKind::Char('"'));
+        assert_eq!(first.key(quote).unwrap().commit.as_deref(), Some("“"));
+        for (ctrl, alt) in [(true, false), (false, true)] {
+            let reply = first.key(KeyRequest { ctrl, alt, ..quote }).unwrap();
+            assert!(!reply.consumed && reply.commit.is_none());
+        }
+        with_session(|second| {
+            assert_eq!(second.key(quote).unwrap().commit.as_deref(), Some("“"));
+        });
+        assert_eq!(first.key(quote).unwrap().commit.as_deref(), Some("”"));
+    });
+}
+
+#[test]
+fn punctuation_and_numbers_survive_the_handwritten_protocol() {
+    with_session(|session| {
+        let mut send = |kind| session.key(key(kind)).unwrap();
+        let mut decimal = String::new();
+        for ch in "3.14".chars() {
+            let update = send(match ch.to_digit(10) {
+                Some(n) => KeyKind::Digit(n as u8),
+                None => KeyKind::Char(ch),
+            });
+            if update.consumed {
+                decimal.push_str(&update.commit.unwrap());
+            } else {
+                decimal.push(ch);
+            }
+        }
+        assert_eq!(decimal, "3.14");
+        for (code, expected) in [("nihao.", "你好。"), ("\"nihao\"", "“你好”")] {
+            let mut text = String::new();
+            for ch in code.chars() {
+                let update = send(KeyKind::Char(ch));
+                assert!(update.consumed);
+                assert_eq!(update.commit_cursor_back, 0);
+                if let Some(commit) = update.commit {
+                    text.push_str(&commit);
+                }
+            }
+            assert_eq!(text, expected);
+        }
     });
 }
 
@@ -59,10 +107,12 @@ fn key(kind: KeyKind) -> KeyRequest {
 }
 
 fn with_session(test: impl FnOnce(&mut Session)) {
+    static NEXT: AtomicU32 = AtomicU32::new(1);
     let name = format!(
-        r"\\.\pipe\Graver.Pinyin.{}.{:?}",
+        "{}.Test.{}.{}",
+        graver_service::user_pipe_name().unwrap(),
         std::process::id(),
-        thread::current().id()
+        NEXT.fetch_add(1, Ordering::Relaxed)
     );
     let ready = AtomicBool::new(false);
     thread::scope(|scope| {

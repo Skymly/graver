@@ -90,6 +90,7 @@ impl PinyinMin {
             pages: usize::from(self.matched_text().is_some()),
             cursor: self.preedit.len(),
             commit,
+            commit_cursor_back: 0,
             consumed,
         }
     }

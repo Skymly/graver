@@ -55,11 +55,15 @@ module Ipc =
           correct_gn: bool
           fuzzy_retroflex: bool
           learn: bool
-          fixed_first: bool }
+          fixed_first: bool
+          chinese_punctuation: bool
+          full_width: bool
+          auto_pair_punctuation: bool }
 
     let defaults =
         { page_size = 5; vertical = false; correct_gn = false; fuzzy_retroflex = false
-          learn = false; fixed_first = false }
+          learn = false; fixed_first = false
+          chinese_punctuation = true; full_width = false; auto_pair_punctuation = false }
 
     type Phrases = { Source: string; Revision: uint64; Recovered: bool }
 
@@ -111,13 +115,20 @@ module Ipc =
             let! root = this.Exchange request
             if root.GetProperty("op").GetString() <> "settings" then raise (InvalidDataException())
             let data = root.GetProperty("settings")
+            let optionalBool (name: string) fallback =
+                match data.TryGetProperty(name) with
+                | true, field -> field.GetBoolean()
+                | false, _ -> fallback
             let value =
                 { page_size = data.GetProperty("page_size").GetInt32()
                   vertical = data.GetProperty("vertical").GetBoolean()
                   correct_gn = data.GetProperty("correct_gn").GetBoolean()
                   fuzzy_retroflex = data.GetProperty("fuzzy_retroflex").GetBoolean()
                   learn = data.GetProperty("learn").GetBoolean()
-                  fixed_first = data.GetProperty("fixed_first").GetBoolean() }
+                  fixed_first = data.GetProperty("fixed_first").GetBoolean()
+                  chinese_punctuation = optionalBool "chinese_punctuation" defaults.chinese_punctuation
+                  full_width = optionalBool "full_width" defaults.full_width
+                  auto_pair_punctuation = optionalBool "auto_pair_punctuation" defaults.auto_pair_punctuation }
             if value.page_size < 3 || value.page_size > 9 then raise (InvalidDataException())
             return value, root.GetProperty("recovered").GetBoolean()
         }

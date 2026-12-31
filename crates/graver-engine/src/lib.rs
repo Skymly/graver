@@ -6,14 +6,18 @@
 //! This crate must stay free of Win32 and UI dependencies so the out-of-process
 //! service can own the scaffold, and the in-process TSF DLL does not have to.
 
+#![forbid(unsafe_code)]
+
 use std::{collections::BTreeMap, sync::Arc};
 
 pub use phrases::PhraseBook;
+pub use punctuation::Punctuation;
 
 mod dictionary;
 mod phrases;
 mod pinyin;
 pub mod pinyin_min;
+mod punctuation;
 
 /// Counts for explicitly confirmed entries of the offline dictionary only.
 pub type Frequencies = BTreeMap<String, u32>;
@@ -78,6 +82,8 @@ pub struct Update {
     pub cursor: usize,
     /// Text to insert into the focused application. Present only on the event that commits.
     pub commit: Option<String>,
+    /// UTF-16 units to move back from the end of the committed text, e.g. inside a pair.
+    pub commit_cursor_back: usize,
     /// `false` means the host should keep the key.
     pub consumed: bool,
 }
@@ -103,6 +109,13 @@ impl Engine {
     pub fn configure_pinyin(&mut self, size: usize, correct_gn: bool, fuzzy_retroflex: bool) {
         if let Some(pinyin) = &mut self.pinyin {
             pinyin.configure(size, correct_gn, fuzzy_retroflex);
+        }
+    }
+
+    /// Reapplying the same settings preserves quote and number context.
+    pub fn set_punctuation(&mut self, options: Punctuation) {
+        if let Some(pinyin) = &mut self.pinyin {
+            pinyin.punctuation.configure(options);
         }
     }
 
@@ -187,6 +200,7 @@ impl Engine {
             pages: 0,
             cursor: self.preedit.encode_utf16().count(),
             commit,
+            commit_cursor_back: 0,
             consumed,
         }
     }
@@ -273,6 +287,72 @@ mod tests {
         ));
         assert!(!update.consumed);
         assert_eq!(engine.preedit(), "a");
+    }
+
+    #[test]
+    fn punctuation_and_width_ignore_ctrl_and_alt_but_accept_shifted_symbols() {
+        for modifiers in [
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+            Modifiers {
+                alt: true,
+                ..Modifiers::default()
+            },
+        ] {
+            let mut e = Engine::pinyin();
+            e.set_punctuation(Punctuation {
+                full_width: true,
+                auto_pair_punctuation: true,
+                ..Punctuation::default()
+            });
+            for kind in [
+                KeyKind::Char('('),
+                KeyKind::Char('a'),
+                KeyKind::Digit(2),
+                KeyKind::Space,
+            ] {
+                let update = e.handle(modified(kind, modifiers));
+                assert!(!update.consumed && update.commit.is_none());
+                assert_eq!(update.commit_cursor_back, 0);
+                assert!(update.preedit.is_empty());
+            }
+
+            e.set_punctuation(Punctuation::default());
+            e.handle(modified(KeyKind::Digit(3), modifiers));
+            assert_eq!(
+                e.handle(key(KeyKind::Char('.'))).commit.as_deref(),
+                Some("。")
+            );
+            let mut shown = e.handle(key(KeyKind::Char('n')));
+            shown.consumed = false;
+            for ch in [';', '!', '"'] {
+                assert_eq!(e.handle(modified(KeyKind::Char(ch), modifiers)), shown);
+            }
+            let shifted = Modifiers {
+                shift: true,
+                ..Modifiers::default()
+            };
+            let result = e.handle(modified(KeyKind::Char('"'), shifted));
+            assert_eq!(result.commit, Some(shown.candidates[0].text.clone() + "“"));
+        }
+    }
+
+    #[test]
+    fn latin_buffer_ignores_punctuation_options() {
+        let mut e = Engine::new();
+        e.set_punctuation(Punctuation {
+            full_width: true,
+            auto_pair_punctuation: true,
+            ..Punctuation::default()
+        });
+        for ch in "(a1.".chars() {
+            assert!(e.handle(key(KeyKind::Char(ch))).commit.is_none());
+        }
+        let result = e.handle(key(KeyKind::Space));
+        assert_eq!(result.commit.as_deref(), Some("(a1."));
+        assert_eq!(result.commit_cursor_back, 0);
     }
 
     #[test]

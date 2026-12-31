@@ -395,7 +395,80 @@ mod tests {
     fn unique_pipe_name(label: &str) -> String {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        format!(r"\\.\pipe\Graver.{label}.{}.{n}", std::process::id())
+        format!(
+            "{}.Test.{}.{label}.{n}",
+            crate::user_pipe_name().unwrap(),
+            std::process::id()
+        )
+    }
+
+    fn with_pinyin(settings: graver_ipc::Settings, test: impl FnOnce(&mut graver_tsf::Session)) {
+        let name = unique_pipe_name("Pinyin");
+        let mut pipe = create_pipe(&name).unwrap();
+        let client = graver_tsf::Session::connect(&name).unwrap();
+        connect(&mut pipe).unwrap();
+        thread::scope(|scope| {
+            let server = scope.spawn(|| session(&mut pipe, &Store::configured(settings), TIMEOUTS));
+            let mut client = client;
+            let start = client.start_pinyin().unwrap();
+            assert_eq!(start.chinese_punctuation, settings.chinese_punctuation);
+            assert_eq!(start.full_width, settings.full_width);
+            assert_eq!(start.auto_pair_punctuation, settings.auto_pair_punctuation);
+            test(&mut client);
+            drop(client);
+            server.join().unwrap().unwrap();
+        });
+    }
+
+    fn press(
+        client: &mut graver_tsf::Session,
+        kind: graver_tsf::KeyKind,
+    ) -> graver_tsf::CompositionUpdate {
+        client
+            .key(graver_tsf::KeyRequest {
+                kind,
+                shift: false,
+                ctrl: false,
+                alt: false,
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn width_and_pairing_are_known_before_the_first_key() {
+        use graver_tsf::KeyKind::{Char, Digit};
+        let settings = graver_ipc::Settings {
+            auto_pair_punctuation: true,
+            ..Default::default()
+        };
+        with_pinyin(settings, |client| {
+            let update = press(client, Char('('));
+            assert_eq!(update.commit.as_deref(), Some("（）"));
+            assert_eq!(update.commit_cursor_back, 1);
+            assert_eq!(press(client, Char('n')).preedit, "n");
+        });
+        with_pinyin(
+            graver_ipc::Settings {
+                full_width: true,
+                ..settings
+            },
+            |client| {
+                let text: String = (0..4)
+                    .map(|n| press(client, Digit(n)).commit.unwrap())
+                    .collect();
+                assert_eq!(text, "０１２３");
+                assert_eq!(press(client, Char('a')).commit.as_deref(), Some("ａ"));
+            },
+        );
+        with_pinyin(
+            graver_ipc::Settings {
+                chinese_punctuation: false,
+                ..settings
+            },
+            |client| {
+                assert!(!press(client, Char('(')).consumed);
+            },
+        );
     }
 
     const SHORT: Timeouts = Timeouts {

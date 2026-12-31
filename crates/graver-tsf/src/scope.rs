@@ -10,9 +10,10 @@ pub(super) enum Scope {
     Allowed,
     Blocked,
     Unavailable,
+    AfterDigit,
 }
 
-pub(super) fn check(context: &ITfContext, client_id: u32) -> Scope {
+pub(super) fn check(context: &ITfContext, client_id: u32, check_digit: bool) -> Scope {
     if let Ok(manager) = context.cast::<ITfCompartmentMgr>() {
         for guid in [
             GUID_COMPARTMENT_KEYBOARD_DISABLED,
@@ -29,6 +30,7 @@ pub(super) fn check(context: &ITfContext, client_id: u32) -> Scope {
     let edit: ITfEditSession = CheckScope {
         context: context.clone(),
         result: result.clone(),
+        check_digit,
     }
     .into();
     let status = unsafe { context.RequestEditSession(client_id, &edit, TF_ES_READ | TF_ES_SYNC) };
@@ -47,6 +49,7 @@ fn observation(status: Result<windows_core::HRESULT>, selection: Option<Scope>) 
 struct CheckScope {
     context: ITfContext,
     result: Rc<Cell<Option<Scope>>>,
+    check_digit: bool,
 }
 
 impl ITfEditSession_Impl for CheckScope_Impl {
@@ -63,7 +66,7 @@ impl ITfEditSession_Impl for CheckScope_Impl {
                 );
                 let range = ManuallyDrop::take(&mut selection.range);
                 result?;
-                if fetched == 0 {
+                if fetched != 1 {
                     return Ok(());
                 }
                 let Some(range) = range else { return Ok(()) };
@@ -98,6 +101,31 @@ impl ITfEditSession_Impl for CheckScope_Impl {
                         return Ok(());
                     }
                 }
+                // Only inspect the preceding unit inside this authorized read
+                // session. The text itself never leaves the edit lock.
+                if self.check_digit {
+                    if selection.style.fInterimChar.as_bool() {
+                        return Ok(());
+                    }
+                    if range.IsEmpty(ec)?.as_bool() {
+                        let mut shifted = 0;
+                        range.ShiftStart(ec, -1, &mut shifted, std::ptr::null())?;
+                        if shifted.unsigned_abs() == 1 {
+                            let mut unit = [0u16];
+                            let mut read = 0;
+                            range.GetText(ec, 0, &mut unit, &mut read)?;
+                            if read != 1 {
+                                return Ok(());
+                            }
+                            if (0x30..=0x39).contains(&unit[0]) {
+                                self.result.set(Some(Scope::AfterDigit));
+                                return Ok(());
+                            }
+                        } else if shifted != 0 {
+                            return Ok(());
+                        }
+                    }
+                }
             }
             self.result.set(Some(Scope::Allowed));
             Ok(())
@@ -117,5 +145,9 @@ mod tests {
         assert_eq!(observation(Ok(S_OK), None), Scope::Unavailable);
         assert_eq!(observation(Ok(S_OK), Some(Scope::Allowed)), Scope::Allowed);
         assert_eq!(observation(Ok(S_OK), Some(Scope::Blocked)), Scope::Blocked);
+        assert_eq!(
+            observation(Ok(S_OK), Some(Scope::AfterDigit)),
+            Scope::AfterDigit
+        );
     }
 }

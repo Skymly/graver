@@ -59,6 +59,7 @@ pub struct CompositionUpdate {
     pub id: u64,
     pub preedit: String,
     pub commit: Option<String>,
+    pub commit_cursor_back: usize,
     pub consumed: bool,
     pub candidates: Vec<String>,
     pub comments: Vec<String>,
@@ -67,6 +68,9 @@ pub struct CompositionUpdate {
     pub pages: usize,
     pub cursor: usize,
     pub vertical: bool,
+    pub chinese_punctuation: bool,
+    pub full_width: bool,
+    pub auto_pair_punctuation: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -167,6 +171,8 @@ pub fn parse_response(payload: &[u8]) -> Result<ClientResponse, ProtocolError> {
                 Json::Null => None,
                 other => Some(other.as_str()?.to_owned()),
             };
+            let consumed = value.field("consumed")?.as_bool()?;
+            let commit_cursor_back = value.number_or("commit_cursor_back", 0)?;
             if preedit.chars().any(char::is_control)
                 || commit.as_deref().is_some_and(|s| {
                     !preedit.is_empty() || s.len() > 2048 || s.chars().any(char::is_control)
@@ -174,18 +180,35 @@ pub fn parse_response(payload: &[u8]) -> Result<ClientResponse, ProtocolError> {
             {
                 return Err(ProtocolError::Invalid);
             }
+            if commit_cursor_back != 0 {
+                let text = commit.as_deref().ok_or(ProtocolError::Invalid)?;
+                let len = text.encode_utf16().count();
+                if !consumed
+                    || commit_cursor_back > len
+                    || text
+                        .encode_utf16()
+                        .nth(len - commit_cursor_back)
+                        .is_some_and(|unit| (0xdc00..=0xdfff).contains(&unit))
+                {
+                    return Err(ProtocolError::Invalid);
+                }
+            }
             Ok(ClientResponse::Update(CompositionUpdate {
                 id,
                 preedit,
                 cursor,
-                vertical: value.field("vertical").map_or(Ok(false), Json::as_bool)?,
+                vertical: value.bool_or("vertical", false)?,
+                chinese_punctuation: value.bool_or("chinese_punctuation", false)?,
+                full_width: value.bool_or("full_width", false)?,
+                auto_pair_punctuation: value.bool_or("auto_pair_punctuation", false)?,
                 selected,
                 page,
                 pages,
                 candidates,
                 comments,
                 commit,
-                consumed: value.field("consumed")?.as_bool()?,
+                commit_cursor_back,
+                consumed,
             }))
         }
         _ => Err(ProtocolError::Invalid),
@@ -261,6 +284,10 @@ enum Json {
 }
 
 impl Json {
+    fn bool_or(&self, name: &str, default: bool) -> Result<bool, ProtocolError> {
+        self.field(name).map_or(Ok(default), Json::as_bool)
+    }
+
     fn number_or(&self, name: &str, default: usize) -> Result<usize, ProtocolError> {
         match self.field(name) {
             Ok(v) => usize::try_from(v.as_u64()?).map_err(|_| ProtocolError::Invalid),
@@ -620,6 +647,36 @@ mod tests {
                 message: "unsupported protocol version 99".into(),
             }
         );
+    }
+
+    #[test]
+    fn paired_commit_cannot_move_outside_its_own_utf16_text() {
+        let frame = |commit: &str, back: &str, consumed: bool| {
+            let json = format!(
+                r#"{{"op":"update","v":1,"id":2,"preedit":"","candidates":[],"commit":{commit},"consumed":{consumed},"chinese_punctuation":true,"auto_pair_punctuation":true,"commit_cursor_back":{back}}}"#
+            );
+            parse_response(json.as_bytes())
+        };
+        assert!(matches!(
+            frame(r#""（𠀀）""#, "1", true).unwrap(),
+            ClientResponse::Update(CompositionUpdate {
+                chinese_punctuation: true,
+                full_width: false,
+                auto_pair_punctuation: true,
+                commit_cursor_back: 1,
+                ..
+            })
+        ));
+        for (text, back, consumed) in [
+            ("null", "1", true),
+            (r#""()""#, "3", true),
+            (r#""（𠀀）""#, "2", true),
+            (r#""()""#, "1", false),
+            (r#""()""#, "4294967297", true),
+            (r#""()""#, "false", true),
+        ] {
+            assert_eq!(frame(text, back, consumed), Err(ProtocolError::Invalid));
+        }
     }
 
     #[test]

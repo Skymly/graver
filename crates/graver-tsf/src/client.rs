@@ -105,13 +105,24 @@ impl Session {
         }
     }
 
-    pub fn start_pinyin(&mut self) -> Result<(), ClientError> {
+    pub fn start_pinyin(&mut self) -> Result<CompositionUpdate, ClientError> {
         let id = self.allocate_id();
-        match self.roundtrip(ClientRequest::StartPinyin { id })? {
+        self.empty_update(ClientRequest::StartPinyin { id })
+    }
+
+    pub(super) fn reset(&mut self) -> Result<CompositionUpdate, ClientError> {
+        let id = self.allocate_id();
+        self.empty_update(ClientRequest::Reset { id })
+    }
+
+    fn empty_update(&mut self, request: ClientRequest) -> Result<CompositionUpdate, ClientError> {
+        match self.roundtrip(request)? {
             ClientResponse::Update(update)
-                if update.preedit.is_empty() && update.commit.is_none() =>
+                if update.preedit.is_empty()
+                    && update.commit.is_none()
+                    && update.candidates.is_empty() =>
             {
-                Ok(())
+                Ok(update)
             }
             _ => Err(ClientError::Protocol(ProtocolError::Invalid)),
         }
@@ -122,18 +133,6 @@ impl Session {
         match self.roundtrip(ClientRequest::Deactivate { id })? {
             ClientResponse::Update(_) | ClientResponse::Pong { .. } => Ok(()),
             ClientResponse::Error { message, .. } => Err(ClientError::Rejected(message)),
-        }
-    }
-
-    pub(super) fn reset(&mut self) -> Result<(), ClientError> {
-        let id = self.allocate_id();
-        match self.roundtrip(ClientRequest::Reset { id })? {
-            ClientResponse::Update(update)
-                if update.preedit.is_empty() && update.commit.is_none() =>
-            {
-                Ok(())
-            }
-            _ => Err(ClientError::Protocol(ProtocolError::Invalid)),
         }
     }
 

@@ -129,6 +129,16 @@ pub struct Settings {
     pub learn: bool,
     #[serde(default)]
     pub fixed_first: bool,
+    #[serde(default = "enabled")]
+    pub chinese_punctuation: bool,
+    #[serde(default)]
+    pub full_width: bool,
+    #[serde(default)]
+    pub auto_pair_punctuation: bool,
+}
+
+fn enabled() -> bool {
+    true
 }
 
 impl Default for Settings {
@@ -140,6 +150,9 @@ impl Default for Settings {
             fuzzy_retroflex: false,
             learn: false,
             fixed_first: false,
+            chinese_punctuation: true,
+            full_width: false,
+            auto_pair_punctuation: false,
         }
     }
 }
@@ -228,7 +241,17 @@ pub enum Response {
         cursor: usize,
         #[serde(default)]
         vertical: bool,
+        // An old peer cannot handle new idle keys. Do not infer support
+        // from the defaults used for local settings files.
+        #[serde(default)]
+        chinese_punctuation: bool,
+        #[serde(default)]
+        full_width: bool,
+        #[serde(default)]
+        auto_pair_punctuation: bool,
         commit: Option<String>,
+        #[serde(default)]
+        commit_cursor_back: usize,
         consumed: bool,
     },
     Error {
@@ -330,6 +353,30 @@ mod tests {
         let response = Response::Pong { v: 1, id: 1 };
         let json = serde_json::to_string(&response).unwrap();
         assert!(json.contains("\"op\":\"pong\""));
+    }
+
+    #[test]
+    fn old_settings_enable_chinese_marks_but_old_updates_do_not_claim_support() {
+        let settings: Settings = serde_json::from_str(
+            r#"{"page_size":5,"vertical":false,"correct_gn":false,"fuzzy_retroflex":false}"#,
+        )
+        .unwrap();
+        assert!(settings.chinese_punctuation);
+        assert!(!settings.full_width && !settings.auto_pair_punctuation);
+        let response = decode_response(
+            br#"{"op":"update","v":1,"id":2,"preedit":"","candidates":[],"commit":"a","consumed":true}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            response,
+            Response::Update {
+                chinese_punctuation: false,
+                full_width: false,
+                auto_pair_punctuation: false,
+                commit_cursor_back: 0,
+                ..
+            }
+        ));
     }
 
     #[test]

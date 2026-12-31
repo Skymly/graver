@@ -1,5 +1,5 @@
 use crate::dictionary::{Choice, choices, single_characters};
-use crate::{Frequencies, Input, KeyKind, PhraseBook, Update};
+use crate::{Frequencies, Input, KeyKind, PhraseBook, Update, punctuation};
 use std::{cmp::Reverse, sync::Arc};
 
 const MAX_CODE: usize = 128;
@@ -15,6 +15,7 @@ pub(super) struct Pinyin {
     size: usize,
     correct_gn: bool,
     fuzzy_retroflex: bool,
+    pub(super) punctuation: punctuation::State,
     pub(super) phrases: Arc<PhraseBook>,
     pub(super) counts: Option<Arc<Frequencies>>,
     pub(super) fixed_first: bool,
@@ -33,6 +34,7 @@ impl Default for Pinyin {
             size: 5,
             correct_gn: false,
             fuzzy_retroflex: false,
+            punctuation: punctuation::State::default(),
             phrases: Arc::default(),
             counts: None,
             fixed_first: false,
@@ -71,11 +73,24 @@ impl Pinyin {
         self.active = 0;
     }
 
+    fn insert(&mut self, ch: char) {
+        let len = self.code.len() + self.segments.iter().map(|(s, _)| s.len()).sum::<usize>();
+        if len < MAX_CODE {
+            self.code.insert(self.cursor, ch);
+            self.cursor += 1;
+            self.refresh();
+        }
+    }
+
     fn reset(&mut self) {
         self.code.clear();
         self.segments.clear();
         self.cursor = 0;
         self.refresh();
+    }
+
+    fn is_idle(&self) -> bool {
+        self.code.is_empty() && self.segments.is_empty()
     }
 
     fn confirmed(&self) -> String {
@@ -110,24 +125,40 @@ impl Pinyin {
     pub(super) fn handle(&mut self, input: Input) -> Update {
         self.selected_word = None;
         let mut commit = None;
+        let mut commit_cursor_back = 0;
         let mut consumed = false;
         match input {
-            Input::Reset => self.reset(),
-            Input::Key(key) if !key.modifiers.ctrl && !key.modifiers.alt => {
+            Input::Reset => {
+                self.reset();
+                self.punctuation.reset();
+            }
+            Input::Key(key) if key.modifiers.ctrl || key.modifiers.alt => {
+                self.punctuation.after_digit = false;
+            }
+            Input::Key(key) if self.is_idle() => {
+                if let Some((text, back)) = self.punctuation.idle(key.kind) {
+                    commit = Some(text);
+                    commit_cursor_back = back;
+                    consumed = true;
+                } else if let KeyKind::Char(ch @ 'a'..='z') = key.kind {
+                    self.insert(ch);
+                    consumed = true;
+                }
+            }
+            Input::Key(key) => {
                 consumed = true;
-                match key.kind {
+                let kind = match key.kind {
+                    KeyKind::Char(';') => KeyKind::Down,
+                    KeyKind::Char('-') => KeyKind::PageUp,
+                    KeyKind::Char('=') => KeyKind::PageDown,
+                    other => other,
+                };
+                match kind {
                     KeyKind::Char(ch)
                         if ch.is_ascii_lowercase() || (ch == '\'' && self.cursor > 0) =>
                     {
-                        let len = self.code.len()
-                            + self.segments.iter().map(|(s, _)| s.len()).sum::<usize>();
-                        if len < MAX_CODE {
-                            self.code.insert(self.cursor, ch);
-                            self.cursor += 1;
-                            self.refresh();
-                        }
+                        self.insert(ch);
                     }
-                    _ if self.code.is_empty() => consumed = false,
                     // At the start of an existing code this cannot be a separator.
                     // Match the literal fallback TSF uses for an accepted key.
                     KeyKind::Char('\'') => {
@@ -149,6 +180,25 @@ impl Pinyin {
                             commit = Some(format!("{}{}{ch}", self.confirmed(), self.code));
                             self.reset();
                         }
+                    }
+                    KeyKind::Char(ch) if ch.is_ascii_punctuation() || matches!(ch, '《' | '》') =>
+                    {
+                        // An implicit confirmation is not a learning event. A prefix
+                        // choice leaves the rest of the code literal before the mark.
+                        let mut text = self.confirmed();
+                        let mut rest = self.code.as_str();
+                        if let Some(choice) = self.choices.get(self.active) {
+                            text.push_str(&choice.candidate.text);
+                            rest = &rest[choice.used..];
+                        }
+                        text.push_str(rest);
+                        let (mark, back) = self
+                            .punctuation
+                            .translate(ch)
+                            .unwrap_or_else(|| (ch.into(), 0));
+                        commit = Some(text + &mark);
+                        commit_cursor_back = back;
+                        self.reset();
                     }
                     KeyKind::Digit(0) if self.singles => self.refresh(),
                     KeyKind::Digit(0) => {
@@ -203,9 +253,8 @@ impl Pinyin {
                     _ => consumed = false,
                 }
             }
-            _ => {}
         }
-        if self.code.is_empty() {
+        if self.is_idle() {
             self.counts = None;
         }
         let page = self.active / self.size;
@@ -213,6 +262,7 @@ impl Pinyin {
         Update {
             consumed,
             commit,
+            commit_cursor_back,
             cursor: prefix.encode_utf16().count() + self.cursor,
             preedit: prefix + &self.code,
             selected: self.active % self.size,

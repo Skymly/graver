@@ -37,6 +37,14 @@
                 <CheckBox Content="拼写纠错：将误输的 gn 识别为 ng" IsChecked="{Binding CorrectGn, Mode=TwoWay}"/>
                 <TextBlock Classes="muted" Text="例如，开启纠错后，输入 gognping 也能找到“公平”。回车保留原始拼写。"/>
                 <Separator Margin="0,6"/>
+                <TextBlock Classes="section" Text="标点与全半角"/>
+                <StackPanel Orientation="Horizontal" Spacing="24">
+                    <CheckBox Content="中文标点" IsEnabled="{Binding !FullWidth}" IsChecked="{Binding ChinesePunctuation, Mode=TwoWay}"/>
+                    <CheckBox Content="全角输入" IsChecked="{Binding FullWidth, Mode=TwoWay}"/>
+                    <CheckBox Content="标点自动配对" IsEnabled="{Binding CanPair}" IsChecked="{Binding AutoPairPunctuation, Mode=TwoWay}"/>
+                </StackPanel>
+                <TextBlock Classes="muted" Text="中文标点保留数字后的半角句点和冒号。开启配对后，光标停在括号或引号内。全角模式直接输出全角字符，不组字。"/>
+                <Separator Margin="0,6"/>
                 <TextBlock Classes="section" Text="词频与隐私"/>
                 <StackPanel Orientation="Horizontal" Spacing="24">
                     <CheckBox Content="学习选词频率" IsChecked="{Binding Learn, Mode=TwoWay}"/>

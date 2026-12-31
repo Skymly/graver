@@ -67,6 +67,14 @@ pub(super) fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 impl Store {
+    #[cfg(test)]
+    pub fn configured(settings: Settings) -> Self {
+        Self {
+            current: RwLock::new((settings, false)),
+            ..Self::default()
+        }
+    }
+
     pub fn local() -> Self {
         let Some(root) = std::env::var_os("LOCALAPPDATA") else {
             return Self::default();
