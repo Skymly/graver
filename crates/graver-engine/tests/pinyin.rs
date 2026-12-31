@@ -15,6 +15,29 @@ fn type_code(engine: &mut Engine, code: &str) -> Update {
 }
 
 #[test]
+fn exact_shi_candidates_stay_ahead_of_fuzzy_alternatives() {
+    let mut engine = Engine::pinyin();
+    engine.configure_pinyin(9, false, false);
+    let baseline = type_code(&mut engine, "shi");
+    assert_eq!(baseline.candidates[1].text, "时");
+    engine.configure_pinyin(9, true, true);
+    let page = type_code(&mut engine, "shi");
+    assert_eq!(page.candidates, baseline.candidates);
+    assert_eq!(
+        press(&mut engine, KeyKind::Digit(2)).commit.as_deref(),
+        Some("时")
+    );
+    for (code, target) in [("gognping", "公平"), ("zongguo", "中国")] {
+        assert!(
+            type_code(&mut engine, code)
+                .candidates
+                .iter()
+                .any(|c| c.text == target)
+        );
+    }
+}
+
+#[test]
 fn nihao_shows_candidates_at_each_step_then_commits_once() {
     let mut engine = Engine::pinyin();
     for (i, ch) in "nihao".char_indices() {

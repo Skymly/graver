@@ -199,12 +199,12 @@ pub(super) fn choices(input: &str, correct_gn: bool, fuzzy_retroflex: bool) -> V
     let key = input.replace('\'', "");
     let (ids, next) = search(&key);
     let exact = words(ids).filter(|w| boundaries_match(w.code, input));
-    let mut exact = exact.take(LIMIT);
-    let winner = exact.next();
-    if let Some(first) = &winner {
-        add(first.text, first.code, input.len(), true);
+    let mut exact = exact.take(LIMIT).peekable();
+    let has_exact = exact.peek().is_some();
+    for word in exact {
+        add(word.text, word.code, input.len(), true);
     }
-    // Keep the exact winner. Limit alternatives to a single changed initial
+    // Keep all exact readings first. Limit alternatives to a single changed initial
     // so fuzzy matching cannot grow exponentially with sentence length.
     if correct_gn && input.contains("gn") {
         let fixed = input.replace("gn", "ng");
@@ -231,9 +231,6 @@ pub(super) fn choices(input: &str, correct_gn: bool, fuzzy_retroflex: bool) -> V
             }
         }
     }
-    for word in exact {
-        add(word.text, word.code, input.len(), true);
-    }
     if let Some(text) = sentence(input) {
         add(&text, "", input.len(), false);
     }
@@ -257,7 +254,7 @@ pub(super) fn choices(input: &str, correct_gn: bool, fuzzy_retroflex: bool) -> V
             add(word.text, word.code, input.len(), false);
         }
     }
-    if winner.is_none() && input.len() >= 4 && !input.ends_with('\'') {
+    if !has_exact && input.len() >= 4 && !input.ends_with('\'') {
         for word in completions(input, &key, next) {
             add(word.text, word.code, input.len(), false);
         }

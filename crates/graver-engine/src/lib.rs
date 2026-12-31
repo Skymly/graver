@@ -150,13 +150,16 @@ impl Engine {
     }
 
     fn handle_key(&mut self, event: KeyEvent) -> Update {
+        const MAX_PREEDIT_UTF16: usize = 512;
         if event.modifiers.ctrl || event.modifiers.alt {
             return self.snapshot(false, None);
         }
 
         match event.kind {
             KeyKind::Char(ch) if !ch.is_control() => {
-                self.preedit.push(ch);
+                if self.preedit.encode_utf16().count() + ch.len_utf16() <= MAX_PREEDIT_UTF16 {
+                    self.preedit.push(ch);
+                }
                 self.snapshot(true, None)
             }
             KeyKind::Backspace if !self.preedit.is_empty() => {
@@ -202,6 +205,23 @@ mod tests {
 
     fn modified(kind: KeyKind, modifiers: Modifiers) -> Input {
         Input::Key(KeyEvent { kind, modifiers })
+    }
+
+    #[test]
+    fn latin_buffer_respects_the_utf16_limit_without_splitting_a_scalar() {
+        let mut engine = Engine::new();
+        for _ in 0..600 {
+            engine.handle(key(KeyKind::Char('a')));
+        }
+        assert_eq!(engine.preedit().len(), 512);
+        engine.handle(key(KeyKind::Backspace));
+        let astral = KeyKind::Char('\u{20000}');
+        assert_eq!(engine.handle(key(astral)).cursor, 511);
+        engine.handle(key(KeyKind::Backspace));
+        assert_eq!(engine.handle(key(astral)).cursor, 512);
+        let text = engine.handle(key(KeyKind::Enter)).commit.unwrap();
+        assert_eq!(text.encode_utf16().count(), 512);
+        assert!(text.ends_with('\u{20000}'));
     }
 
     #[test]

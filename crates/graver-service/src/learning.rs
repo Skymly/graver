@@ -112,14 +112,17 @@ impl Learning {
 }
 
 fn persist(path: &Path, state: &Mutex<State>, clear: bool) -> io::Result<usize> {
+    if clear {
+        // The single writer orders this replacement with flushes. Do not hold
+        // the keystroke lock during disk I/O or publish a failed clear.
+        fs::create_dir_all(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
+        replace(path, b"{}")?;
+        *state.lock().unwrap_or_else(|e| e.into_inner()) = State::default();
+        return Ok(0);
+    }
     let snapshot = {
-        let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
-        if clear {
-            *state = State {
-                dirty: true,
-                ..Default::default()
-            };
-        } else if state.invalid {
+        let state = state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.invalid {
             return Err(io::ErrorKind::InvalidData.into());
         } else if !state.dirty {
             return Ok(state.counts.len());
@@ -133,4 +136,36 @@ fn persist(path: &Path, state: &Mutex<State>, clear: bool) -> io::Result<usize> 
         state.dirty = false;
     }
     Ok(snapshot.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_clear_preserves_counts_and_recovery_state_until_replace_succeeds() {
+        let root = std::env::temp_dir().join(format!("Graver.clear.{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let path = root.join("learning.json");
+        fs::create_dir(&path).unwrap(); // A directory cannot be replaced by the file.
+        let state = Mutex::new(State {
+            counts: Arc::new(Frequencies::from([("word".into(), 3)])),
+            dirty: true,
+            invalid: true,
+        });
+        let failed = persist(&path, &state, true);
+        fs::remove_dir(&path).unwrap();
+        assert!(failed.is_err());
+        {
+            let current = state.lock().unwrap();
+            assert_eq!(current.counts.get("word"), Some(&3));
+            assert!(current.invalid && current.dirty);
+        }
+        assert_eq!(persist(&path, &state, true).unwrap(), 0);
+        assert!(load(&path).unwrap().is_empty());
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(root).unwrap();
+        let current = state.lock().unwrap();
+        assert!(current.counts.is_empty() && !current.invalid && !current.dirty);
+    }
 }
