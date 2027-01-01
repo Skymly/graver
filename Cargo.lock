@@ -21,6 +21,8 @@ version = "0.1.0"
 dependencies = [
  "graver-engine",
  "graver-ipc",
+ "graver-tsf",
+ "serde_json",
  "thiserror",
  "windows",
 ]

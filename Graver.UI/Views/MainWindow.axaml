@@ -3,68 +3,102 @@
         xmlns:vm="using:Graver.UI.ViewModels"
         xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
         xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
-        mc:Ignorable="d" d:DesignWidth="880" d:DesignHeight="640"
+        mc:Ignorable="d" d:DesignWidth="580" d:DesignHeight="622"
         x:Class="Graver.UI.Views.MainWindow"
         x:DataType="vm:MainWindowViewModel"
-        Title="Graver"
-        Width="880"
-        Height="640"
-        MinWidth="760"
-        MinHeight="560"
+        Title="Graver 输入法设置"
+        Width="580"
+        Height="622"
+        MinWidth="480"
+        MinHeight="360"
         WindowStartupLocation="CenterScreen"
-        FontFamily="Inter, Microsoft YaHei UI, Segoe UI">
+        FontFamily="Microsoft YaHei UI, Segoe UI">
 
     <Design.DataContext>
         <vm:MainWindowViewModel/>
     </Design.DataContext>
 
-    <Grid Margin="32" RowDefinitions="Auto,*,Auto" RowSpacing="24">
-        <StackPanel Spacing="6">
-            <TextBlock Text="Graver" FontSize="34" FontWeight="SemiBold"/>
-            <TextBlock Classes="muted" Text="设置界面。它不会被注入到其他程序。"/>
-        </StackPanel>
-
-        <ScrollViewer Grid.Row="1">
-            <StackPanel Spacing="16">
-                <TextBlock Classes="muted"
-                           Text="系统入口留在各个应用进程里。组字引擎和这个窗口留在外面，避免把运行时和词库注入宿主。"/>
-
-                <Grid ColumnDefinitions="*,*,*" ColumnSpacing="12">
-                    <Border Classes="card" Grid.Column="0">
-                        <StackPanel Spacing="8">
-                            <TextBlock Classes="section" Text="系统入口"/>
-                            <TextBlock Classes="muted" Text="graver_tsf.dll 会被加载进每个应用。目前只导出 COM 入口，注册会失败，所以还不会出现在输入法列表里。"/>
-                        </StackPanel>
-                    </Border>
-                    <Border Classes="card" Grid.Column="1">
-                        <StackPanel Spacing="8">
-                            <TextBlock Classes="section" Text="组字引擎"/>
-                            <TextBlock Classes="muted" Text="graver-service 常驻在用户会话里。每个连接有自己的会话。当前方案只缓冲字符，不是拼音或五笔。"/>
-                        </StackPanel>
-                    </Border>
-                    <Border Classes="card" Grid.Column="2">
-                        <StackPanel Spacing="8">
-                            <TextBlock Classes="section" Text="设置"/>
-                            <TextBlock Classes="muted" Text="方案、词库和外观以后放在这里。探测只确认管道还活着。"/>
-                        </StackPanel>
-                    </Border>
+    <TabControl x:Name="Sections" Padding="0" Margin="12,0">
+    <TabItem Header="输入与候选">
+      <Grid RowDefinitions="*,Auto">
+        <ScrollViewer>
+            <StackPanel Margin="12,14,12,12" Spacing="8" IsEnabled="{Binding Ready}">
+                <TextBlock Classes="section" Text="候选窗口"/>
+                <Grid ColumnDefinitions="Auto,Auto,*" ColumnSpacing="16">
+                    <TextBlock Text="每页候选词数" VerticalAlignment="Center"/>
+                    <ComboBox Grid.Column="1" MinWidth="84" ItemsSource="{Binding Sizes}"
+                              SelectedIndex="{Binding SizeIndex, Mode=TwoWay}" AutomationProperties.Name="每页候选词数"/>
+                    <CheckBox Grid.Column="2" Content="竖排显示" IsChecked="{Binding Vertical, Mode=TwoWay}"/>
                 </Grid>
-
-                <Grid ColumnDefinitions="Auto,*" ColumnSpacing="16">
-                    <Button Grid.Column="0"
-                            Content="探测服务"
-                            Command="{Binding PingCommand}"
-                            MinWidth="120"
-                            HorizontalAlignment="Left"
-                            HorizontalContentAlignment="Center"/>
-                    <TextBlock Grid.Column="1"
-                               Text="{Binding Status}"
-                               VerticalAlignment="Center"
-                               TextWrapping="Wrap"/>
+                <TextBlock Classes="muted" Text="空格选择高亮项，数字键直接选词。用 PgUp / PgDn 翻页。"/>
+                <Separator Margin="0,6"/>
+                <TextBlock Classes="section" Text="拼音输入"/>
+                <CheckBox Content="模糊音：z / zh、c / ch、s / sh" IsChecked="{Binding FuzzyRetroflex, Mode=TwoWay}"/>
+                <CheckBox Content="拼写纠错：将误输的 gn 识别为 ng" IsChecked="{Binding CorrectGn, Mode=TwoWay}"/>
+                <TextBlock Classes="muted" Text="例如，开启纠错后，输入 gognping 也能找到“公平”。回车保留原始拼写。"/>
+                <Separator Margin="0,6"/>
+                <TextBlock Classes="section" Text="词频与隐私"/>
+                <StackPanel Orientation="Horizontal" Spacing="24">
+                    <CheckBox Content="学习选词频率" IsChecked="{Binding Learn, Mode=TwoWay}"/>
+                    <CheckBox Content="固定系统首选词" IsEnabled="{Binding Learn}" IsChecked="{Binding FixedFirst, Mode=TwoWay}"/>
+                </StackPanel>
+                <TextBlock Classes="muted" Text="仅在本机记录全拼选中的词和次数。关闭后停止学习和调序，保留已有记录。"/>
+                <Grid ColumnDefinitions="*,Auto" IsVisible="{Binding !ConfirmingClear}">
+                    <TextBlock Text="{Binding Frequency}" VerticalAlignment="Center" TextWrapping="Wrap"/>
+                    <Button Grid.Column="1" Content="清除词频" Command="{Binding ClearCommand}"/>
+                </Grid>
+                <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="8" IsVisible="{Binding ConfirmingClear}">
+                    <TextBlock Text="清除全部词频？不可撤销，不影响自定义短语。" TextWrapping="Wrap" VerticalAlignment="Center"/>
+                    <Button Grid.Column="1" Content="取消" Command="{Binding CancelClearCommand}"/>
+                    <Button Grid.Column="2" Content="确认清除" Command="{Binding ClearCommand}"/>
                 </Grid>
             </StackPanel>
         </ScrollViewer>
-
-        <TextBlock Grid.Row="2" Classes="muted" Text="0.1.0 · 尚未注册到系统"/>
-    </Grid>
+        <Border Grid.Row="1" Background="{DynamicResource GraverCardBrush}" BorderThickness="0,1,0,0"
+                BorderBrush="{DynamicResource GraverCardBorderBrush}" Padding="12,10,12,14">
+            <Grid RowDefinitions="Auto,Auto" ColumnDefinitions="*,Auto,Auto" RowSpacing="10" ColumnSpacing="8">
+                <TextBlock Grid.ColumnSpan="3" Text="{Binding Status}" TextWrapping="Wrap" FontSize="13"/>
+                <Button Grid.Row="1" Content="恢复默认设置" IsEnabled="{Binding Ready}" Command="{Binding ResetCommand}"/>
+                <Button Grid.Row="1" Grid.Column="1" Content="重新读取" IsEnabled="{Binding Idle}" Command="{Binding LoadCommand}"/>
+                <Button Grid.Row="1" Grid.Column="2" Content="保存设置" Classes="accent" IsDefault="True"
+                        IsEnabled="{Binding CanSave}" Command="{Binding SaveCommand}"/>
+            </Grid>
+        </Border>
+      </Grid>
+    </TabItem>
+    <TabItem Header="自定义短语">
+        <Grid RowDefinitions="Auto,*,Auto,Auto" Margin="12,14,12,12" RowSpacing="10">
+            <StackPanel Spacing="4">
+                <TextBlock Classes="section" Text="每行一条：编码=位置,短语"/>
+                <TextBlock Classes="muted" Text="用小写字母和半角符号，位置为 1 到 9。删除整行并保存即可移除短语。"/>
+            </StackPanel>
+            <TextBox Grid.Row="1" Text="{Binding Phrases.Source, Mode=TwoWay}" IsEnabled="{Binding Phrases.Ready}"
+                     AutomationProperties.Name="短语列表" AcceptsReturn="True" TextWrapping="Wrap"
+                     FontFamily="Cascadia Mono, Microsoft YaHei UI" VerticalContentAlignment="Top"
+                     PlaceholderText="例如：dz=1,北京市海淀区" ScrollViewer.VerticalScrollBarVisibility="Auto"/>
+            <TextBlock Grid.Row="2" Text="{Binding Phrases.Status}" TextWrapping="Wrap" FontSize="13"/>
+            <Grid Grid.Row="3" ColumnDefinitions="Auto,Auto,*,Auto,Auto" ColumnSpacing="8">
+                <Button x:Name="ImportPhrases" Content="导入" IsEnabled="{Binding Phrases.Ready}"/>
+                <Button Grid.Column="1" x:Name="ExportPhrases" Content="导出" IsEnabled="{Binding Phrases.Ready}"/>
+                <Button Grid.Column="3" Content="重新读取" IsEnabled="{Binding Phrases.Idle}" Command="{Binding Phrases.LoadCommand}"/>
+                <Button Grid.Column="4" Content="保存短语" Classes="accent" IsEnabled="{Binding Phrases.CanSave}" Command="{Binding Phrases.SaveCommand}"/>
+            </Grid>
+        </Grid>
+    </TabItem>
+    <TabItem Header="本机服务" IsVisible="{Binding Packaged}">
+        <ScrollViewer>
+            <StackPanel Margin="12,14,12,12" Spacing="12">
+                <TextBlock Classes="section" Text="组字服务"/>
+                <TextBlock Classes="muted" Text="服务只在当前用户下运行。重新连接后保留未保存的更改，请核对后保存。"/>
+                <Button Content="启动并连接" Classes="accent" Command="{Binding StartCommand}" IsEnabled="{Binding CanStart}"/>
+                <TextBlock Text="{Binding Status}" TextWrapping="Wrap"/>
+                <Separator Margin="0,6"/>
+                <TextBlock Classes="section" Text="登录时启动"/>
+                <TextBlock Classes="muted" Text="仅启动组字服务，不打开设置窗口。移走开发包前请先关闭此项。更改立即生效，不受恢复默认设置影响。"/>
+                <Button Content="{Binding LoginLabel}" Command="{Binding ToggleLoginCommand}"/>
+                <TextBlock Text="{Binding StartupStatus}" TextWrapping="Wrap"/>
+            </StackPanel>
+        </ScrollViewer>
+    </TabItem>
+    </TabControl>
 </Window>

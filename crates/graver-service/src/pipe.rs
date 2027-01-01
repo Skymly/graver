@@ -5,70 +5,194 @@
 //! grants Everyone read access. AppContainer hosts may be unable to connect;
 //! the text service returns the key instead of widening this ACL.
 
+use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use graver_engine::Engine;
 use graver_ipc::{FrameDecoder, ProtocolError, decode_request, encode_response};
 use windows::{
     Win32::{
         Foundation::{
-            ERROR_BROKEN_PIPE, ERROR_NO_DATA, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED,
-            HANDLE,
+            ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_PIPE_CONNECTED,
+            ERROR_PIPE_NOT_CONNECTED, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
         },
-        Storage::FileSystem::{PIPE_ACCESS_DUPLEX, ReadFile, WriteFile},
-        System::Pipes::{
-            ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
-            PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+        Storage::FileSystem::{
+            FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX, ReadFile,
+            WriteFile,
+        },
+        System::{
+            IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED},
+            Pipes::{
+                ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
+                PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+            },
+            Threading::{CreateEventW, INFINITE, ResetEvent, WaitForSingleObject},
         },
     },
     core::{Error, HRESULT, PCWSTR},
 };
 
-use crate::{ServiceError, dispatch, security::CurrentUserPipeSecurity};
+use crate::{
+    ServiceError, dispatch::dispatch_with, security::CurrentUserPipeSecurity, settings::Store,
+};
+
+const MAX_SESSIONS: usize = 64;
+
+#[derive(Clone, Copy)]
+struct Timeouts {
+    io: Duration,
+    idle: Duration,
+}
+
+const TIMEOUTS: Timeouts = Timeouts {
+    io: Duration::from_secs(5),
+    // An established TSF session may sit between keystrokes for a long time.
+    idle: Duration::from_secs(60 * 60),
+};
 
 pub fn serve_pipe(name: &str) -> Result<(), ServiceError> {
+    let mut listener = Listener::new(name, MAX_SESSIONS)?;
+    let settings = Arc::new(Store::local());
     eprintln!("Graver service listening on {name}");
     loop {
-        let pipe = create_pipe(name)?;
-        connect(&pipe)?;
-        thread::spawn(move || {
-            if let Err(err) = session(pipe)
-                && !matches!(err, ServiceError::Disconnected)
-            {
-                eprintln!("graver-service: {err}");
+        listener.serve_next(&settings, TIMEOUTS)?;
+    }
+}
+
+// Each instance is either queued, accepting, or leased to exactly one session.
+// In particular the first instance stays open even if there are no clients.
+struct Listener<'a> {
+    name: &'a str,
+    idle: Receiver<Pipe>,
+    recycle: SyncSender<Pipe>,
+    remaining: usize,
+}
+
+impl<'a> Listener<'a> {
+    fn new(name: &'a str, limit: usize) -> Result<Self, ServiceError> {
+        assert!((1..=MAX_SESSIONS).contains(&limit));
+        let (recycle, idle) = sync_channel(limit);
+        recycle.send(create_pipe(name)?).unwrap();
+        Ok(Self {
+            name,
+            idle,
+            recycle,
+            remaining: limit - 1,
+        })
+    }
+
+    fn next_instance(&mut self) -> Pipe {
+        if self.remaining == 0 {
+            // The listener itself owns a sender, so this cannot disconnect.
+            return self.idle.recv().unwrap();
+        }
+        let mut delay = Duration::from_millis(50);
+        loop {
+            if let Ok(pipe) = self.idle.try_recv() {
+                return pipe;
             }
-        });
+            match new_instance(self.name, false) {
+                Ok(pipe) => {
+                    self.remaining -= 1;
+                    return pipe;
+                }
+                Err(err) => {
+                    eprintln!(
+                        "graver-service: creating pipe instance failed: {err}; retry in {delay:?}"
+                    );
+                    if let Ok(pipe) = self.idle.recv_timeout(delay) {
+                        return pipe;
+                    }
+                    delay = (delay * 2).min(Duration::from_secs(2));
+                }
+            }
+        }
+    }
+
+    fn serve_next(
+        &mut self,
+        settings: &Arc<Store>,
+        timeouts: Timeouts,
+    ) -> Result<(), ServiceError> {
+        let mut pipe = self.next_instance();
+        connect(&mut pipe)?;
+        let mut lease = Lease {
+            pipe: Some(pipe),
+            recycle: self.recycle.clone(),
+        };
+        let settings = Arc::clone(settings);
+        if let Err(err) = thread::Builder::new().spawn(move || {
+            let result = session(lease.pipe.as_mut().unwrap(), &settings, timeouts);
+            if let Err(err) = result
+                && !matches!(err, ServiceError::Disconnected)
+                && !matches!(err, ServiceError::Io(ref e) if e.kind() == io::ErrorKind::TimedOut)
+            {
+                // Protocol errors may contain part of an untrusted input frame.
+                eprintln!("graver-service: client session ended unexpectedly");
+            }
+        }) {
+            eprintln!("graver-service: starting client session failed: {err}");
+            thread::sleep(Duration::from_millis(100));
+        }
+        Ok(())
+    }
+}
+
+struct Lease {
+    pipe: Option<Pipe>,
+    recycle: SyncSender<Pipe>,
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        // Also reclaim the slot if spawning the worker failed. No I/O is pending.
+        let pipe = self.pipe.take().unwrap();
+        let _ = unsafe { DisconnectNamedPipe(raw(&pipe)) };
+        let _ = self.recycle.send(pipe);
     }
 }
 
 pub fn serve_pipe_once(name: &str, ready: &AtomicBool) -> Result<(), ServiceError> {
-    let pipe = create_pipe(name)?;
+    let mut pipe = create_pipe(name)?;
     ready.store(true, Ordering::SeqCst);
-    connect(&pipe)?;
-    session(pipe)
+    connect(&mut pipe)?;
+    session(&mut pipe, &Store::default(), TIMEOUTS)
 }
 
-fn session(pipe: OwnedHandle) -> Result<(), ServiceError> {
+fn session(pipe: &mut Pipe, settings: &Store, timeouts: Timeouts) -> Result<(), ServiceError> {
     let mut engine = Engine::new();
     let mut decoder = FrameDecoder::new();
     let mut buf = [0u8; 4096];
+    let mut deadline = Instant::now() + timeouts.io;
     loop {
-        let read = match read_some(&pipe, &mut buf) {
+        let read = match pipe.read_some(&mut buf, deadline) {
             Ok(0) => break,
             Ok(n) => n,
             Err(ServiceError::Disconnected) => break,
             Err(err) => return Err(err),
         };
-        for payload in decoder.push(&buf[..read])? {
+        let at_boundary = decoder.pending() == 0;
+        let frames = decoder.push(&buf[..read])?;
+        // A new partial frame gets one budget, not a fresh budget per byte.
+        if decoder.pending() > 0 && (at_boundary || !frames.is_empty()) {
+            deadline = Instant::now() + timeouts.io;
+        }
+        for payload in frames {
             let request = decode_request(&payload)?;
-            let response = dispatch(&mut engine, request);
-            match write_all(&pipe, &encode_response(&response)?) {
+            let response = dispatch_with(&mut engine, request, settings);
+            match pipe.write_all(&encode_response(&response)?, timeouts.io) {
                 Ok(()) => {}
                 Err(ServiceError::Disconnected) => return Ok(()),
                 Err(err) => return Err(err),
             }
+        }
+        if decoder.pending() == 0 {
+            deadline = Instant::now() + timeouts.idle;
         }
     }
     if decoder.pending() > 0 {
@@ -79,7 +203,11 @@ fn session(pipe: OwnedHandle) -> Result<(), ServiceError> {
 
 /// Production pipe constructor. [`serve_pipe`] and [`serve_pipe_once`] are the
 /// only listeners, and both call this function. There is no null-descriptor path.
-fn create_pipe(name: &str) -> Result<OwnedHandle, ServiceError> {
+fn create_pipe(name: &str) -> Result<Pipe, ServiceError> {
+    new_instance(name, true)
+}
+
+fn new_instance(name: &str, first: bool) -> Result<Pipe, ServiceError> {
     let mut security = CurrentUserPipeSecurity::for_current_user()?;
     let wide = wide_null(name);
     let attributes = security.attributes();
@@ -88,9 +216,13 @@ fn create_pipe(name: &str) -> Result<OwnedHandle, ServiceError> {
     let handle = unsafe {
         CreateNamedPipeW(
             PCWSTR(wide.as_ptr()),
-            PIPE_ACCESS_DUPLEX,
+            if first {
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE
+            } else {
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED
+            },
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-            PIPE_UNLIMITED_INSTANCES,
+            MAX_SESSIONS as u32,
             64 * 1024,
             64 * 1024,
             0,
@@ -100,43 +232,132 @@ fn create_pipe(name: &str) -> Result<OwnedHandle, ServiceError> {
     if handle.is_invalid() {
         return Err(last_error());
     }
-    Ok(unsafe { OwnedHandle::from_raw_handle(handle.0) })
+    Pipe::new(unsafe { OwnedHandle::from_raw_handle(handle.0) })
 }
 
-fn connect(pipe: &OwnedHandle) -> Result<(), ServiceError> {
-    match unsafe { ConnectNamedPipe(raw(pipe), None) } {
-        Ok(()) => Ok(()),
-        Err(err) if is_win32(&err, ERROR_PIPE_CONNECTED.0) => Ok(()),
-        Err(err) => Err(ServiceError::Windows(err.to_string())),
-    }
-}
-
-fn read_some(pipe: &OwnedHandle, buf: &mut [u8]) -> Result<usize, ServiceError> {
-    let mut read = 0u32;
-    match unsafe { ReadFile(raw(pipe), Some(buf), Some(&raw mut read), None) } {
-        Ok(()) => Ok(read as usize),
-        Err(err) if is_disconnect(&err) => Err(ServiceError::Disconnected),
-        Err(err) => Err(ServiceError::Windows(err.to_string())),
-    }
-}
-
-fn write_all(pipe: &OwnedHandle, mut data: &[u8]) -> Result<(), ServiceError> {
-    while !data.is_empty() {
-        let mut written = 0u32;
-        match unsafe { WriteFile(raw(pipe), Some(data), Some(&raw mut written), None) } {
-            Ok(()) if written == 0 => {
-                return Err(ServiceError::Windows("pipe write made no progress".into()));
+fn connect(pipe: &mut Pipe) -> Result<(), ServiceError> {
+    loop {
+        match pipe.perform(Operation::Connect, None) {
+            Ok(_) => return Ok(()),
+            Err(ServiceError::Disconnected) => {
+                // A client opened and closed before ConnectNamedPipe. Re-arm
+                // this same instance without releasing ownership of the name.
+                if let Err(err) = unsafe { DisconnectNamedPipe(raw(pipe)) }
+                    && !is_disconnect(&err)
+                {
+                    return Err(ServiceError::Windows(err.to_string()));
+                }
             }
-            Ok(()) => data = &data[written as usize..],
-            Err(err) if is_disconnect(&err) => return Err(ServiceError::Disconnected),
-            Err(err) => return Err(ServiceError::Windows(err.to_string())),
+            Err(err) => return Err(err),
         }
     }
-    Ok(())
 }
 
-fn raw(pipe: &OwnedHandle) -> HANDLE {
-    HANDLE(pipe.as_raw_handle())
+struct Pipe {
+    handle: OwnedHandle,
+    event: OwnedHandle,
+}
+
+enum Operation<'a> {
+    Connect,
+    Read(&'a mut [u8]),
+    Write(&'a [u8]),
+}
+
+impl Pipe {
+    fn new(handle: OwnedHandle) -> Result<Self, ServiceError> {
+        let event = unsafe { CreateEventW(None, true, false, None) }
+            .map_err(|err| ServiceError::Windows(err.to_string()))?;
+        Ok(Self {
+            handle,
+            event: unsafe { OwnedHandle::from_raw_handle(event.0) },
+        })
+    }
+
+    fn read_some(&mut self, buf: &mut [u8], deadline: Instant) -> Result<usize, ServiceError> {
+        self.perform(Operation::Read(buf), Some(deadline))
+    }
+
+    fn write_all(&mut self, mut data: &[u8], timeout: Duration) -> Result<(), ServiceError> {
+        let deadline = Instant::now() + timeout;
+        while !data.is_empty() {
+            let written = self.perform(Operation::Write(data), Some(deadline))?;
+            if written == 0 {
+                return Err(ServiceError::Windows("pipe write made no progress".into()));
+            }
+            data = &data[written..];
+        }
+        Ok(())
+    }
+
+    fn perform(
+        &mut self,
+        op: Operation<'_>,
+        deadline: Option<Instant>,
+    ) -> Result<usize, ServiceError> {
+        if deadline.is_some_and(|end| end <= Instant::now()) {
+            return Err(io::Error::from(io::ErrorKind::TimedOut).into());
+        }
+        let handle = raw(self);
+        let event = HANDLE(self.event.as_raw_handle());
+        let mut overlapped = OVERLAPPED {
+            hEvent: event,
+            ..Default::default()
+        };
+        let ptr = &raw mut overlapped;
+        let mut bytes = 0;
+        // SAFETY: exclusive access serializes use of the manual-reset event.
+        // The stack OVERLAPPED and borrowed buffers stay live until completion,
+        // including when cancellation races a successful transfer.
+        unsafe { ResetEvent(event) }.map_err(|err| ServiceError::Windows(err.to_string()))?;
+        let started = unsafe {
+            match op {
+                Operation::Connect => match ConnectNamedPipe(handle, Some(ptr)) {
+                    Err(err) if is_win32(&err, ERROR_PIPE_CONNECTED.0) => return Ok(0),
+                    result => result,
+                },
+                Operation::Read(buf) => ReadFile(handle, Some(buf), None, Some(ptr)),
+                Operation::Write(data) => WriteFile(handle, Some(data), None, Some(ptr)),
+            }
+        };
+        if let Err(err) = started {
+            if !is_win32(&err, ERROR_IO_PENDING.0) {
+                return Err(pipe_error(err));
+            }
+            let ms = deadline.map_or(INFINITE, |end| {
+                end.saturating_duration_since(Instant::now()).as_millis() as u32
+            });
+            let wait = unsafe { WaitForSingleObject(event, ms) };
+            if wait != WAIT_OBJECT_0 {
+                let error = if wait == WAIT_TIMEOUT {
+                    io::Error::from(io::ErrorKind::TimedOut)
+                } else {
+                    io::Error::last_os_error()
+                };
+                // CancelIoEx only requests cancellation. Even ERROR_NOT_FOUND
+                // can mean completion won the race; always reap before returning.
+                unsafe {
+                    let _ = CancelIoEx(handle, Some(ptr));
+                    let _ = GetOverlappedResult(handle, ptr, &mut bytes, true);
+                }
+                return Err(error.into());
+            }
+        }
+        unsafe { GetOverlappedResult(handle, ptr, &mut bytes, true) }.map_err(pipe_error)?;
+        Ok(bytes as usize)
+    }
+}
+
+fn pipe_error(err: Error) -> ServiceError {
+    if is_disconnect(&err) {
+        ServiceError::Disconnected
+    } else {
+        ServiceError::Windows(err.to_string())
+    }
+}
+
+fn raw(pipe: &Pipe) -> HANDLE {
+    HANDLE(pipe.handle.as_raw_handle())
 }
 
 fn wide_null(value: &str) -> Vec<u16> {
@@ -165,17 +386,169 @@ mod tests {
         KeyKindMessage, KeyMessage, PIPE_NAME, Request, Response, decode_response, encode_request,
     };
     use std::sync::atomic::AtomicU64;
-    use std::time::{Duration, Instant};
     use windows::Win32::{
-        Foundation::{GENERIC_READ, GENERIC_WRITE},
+        Foundation::{ERROR_SEM_TIMEOUT, GENERIC_READ, GENERIC_WRITE, GetLastError},
         Storage::FileSystem::{CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_MODE, OPEN_EXISTING},
-        System::Pipes::GetNamedPipeInfo,
+        System::Pipes::{GetNamedPipeInfo, WaitNamedPipeW},
     };
 
     fn unique_pipe_name(label: &str) -> String {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
         format!(r"\\.\pipe\Graver.{label}.{}.{n}", std::process::id())
+    }
+
+    const SHORT: Timeouts = Timeouts {
+        io: Duration::from_millis(500),
+        idle: Duration::from_secs(30),
+    };
+
+    fn serve_clients(name: &str, limit: usize, clients: usize) -> thread::JoinHandle<()> {
+        let name = name.to_owned();
+        thread::spawn(move || {
+            let mut listener = Listener::new(&name, limit).unwrap();
+            let settings = Arc::new(Store::default());
+            for _ in 0..clients {
+                listener.serve_next(&settings, SHORT).unwrap();
+            }
+            for _ in 0..limit - listener.remaining {
+                listener.idle.recv_timeout(TIMEOUTS.io).unwrap();
+            }
+        })
+    }
+
+    fn wait_client(name: &str) -> Pipe {
+        let start = Instant::now();
+        loop {
+            match open_client(name) {
+                Ok(client) => return client,
+                Err(err) if start.elapsed() >= TIMEOUTS.io => panic!("opening {name}: {err}"),
+                Err(_) => thread::sleep(Duration::from_millis(10)),
+            }
+        }
+    }
+
+    fn assert_busy(name: &str) {
+        let wide = wide_null(name);
+        assert!(!unsafe { WaitNamedPipeW(PCWSTR(wide.as_ptr()), 100) }.as_bool());
+        assert_eq!(unsafe { GetLastError() }, ERROR_SEM_TIMEOUT);
+    }
+
+    #[test]
+    fn open_and_close_before_connect_still_serves_the_next_client() {
+        let name = unique_pipe_name("EarlyClose");
+        let mut pipe = create_pipe(&name).unwrap();
+        drop(open_client(&name).unwrap());
+        let server = thread::spawn(move || {
+            connect(&mut pipe)?;
+            session(&mut pipe, &Store::default(), TIMEOUTS)
+        });
+
+        let mut client = wait_client(&name);
+        ping(&mut client);
+        drop(client);
+        server.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn listener_retries_after_transient_instance_exhaustion() {
+        let name = unique_pipe_name("InstanceRetry");
+        let server_name = name.clone();
+        let (tx, rx) = sync_channel(1);
+        let server = thread::spawn(move || {
+            let mut listener = Listener::new(&server_name, 2).unwrap();
+            let settings = Arc::new(Store::default());
+            let mut active = open_client(&server_name).unwrap();
+            listener.serve_next(&settings, SHORT).unwrap();
+            ping(&mut active);
+
+            // Force the OS limit independently of the listener's own budget.
+            let occupied: Vec<_> = (1..MAX_SESSIONS)
+                .map(|_| new_instance(&server_name, false).unwrap())
+                .collect();
+            assert!(new_instance(&server_name, false).is_err());
+            tx.send(occupied).unwrap();
+            listener.serve_next(&settings, SHORT).unwrap();
+            ping(&mut active);
+        });
+        let occupied = rx.recv_timeout(TIMEOUTS.io).unwrap();
+        thread::sleep(Duration::from_millis(100));
+        drop(occupied);
+        ping(&mut wait_client(&name));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn full_listener_reclaims_silent_client_but_keeps_idle_tsf_session() {
+        let name = unique_pipe_name("Capacity");
+        let server = serve_clients(&name, 2, 3);
+        let mut active = wait_client(&name);
+        ping(&mut active);
+        let mut silent = wait_client(&name);
+        let mut max = 0;
+        unsafe { GetNamedPipeInfo(raw(&active), None, None, None, Some(&mut max)) }.unwrap();
+        assert_eq!(max, MAX_SESSIONS as u32);
+        assert_busy(&name);
+        assert!(
+            create_pipe(&name).is_err(),
+            "lost first-instance protection"
+        );
+
+        // Keep both client handles open: only the service can free a slot.
+        let mut replacement = wait_client(&name);
+        ping(&mut replacement);
+        ping(&mut active);
+        assert!(matches!(
+            silent.read_some(&mut [0], Instant::now() + SHORT.io),
+            Err(ServiceError::Disconnected)
+        ));
+        drop((active, replacement));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn partial_frame_deadline_is_not_extended_by_trickling_bytes() {
+        let name = unique_pipe_name("Trickle");
+        let server = serve_clients(&name, 1, 2);
+        let mut slow = wait_client(&name);
+        let mut frame = encode_request(&Request::Ping { v: 1, id: 1 }).unwrap();
+        frame.push(255); // Start a second frame in the same write as the ping.
+        slow.write_all(&frame, TIMEOUTS.io).unwrap();
+        assert!(matches!(
+            read_response(&mut slow).unwrap(),
+            Response::Pong { .. }
+        ));
+        for _ in 0..15 {
+            thread::sleep(SHORT.io / 5);
+            match slow.write_all(&[0], TIMEOUTS.io) {
+                Ok(()) => continue,
+                Err(ServiceError::Disconnected) => break,
+                Err(err) => panic!("unexpected write failure: {err}"),
+            }
+        }
+        assert!(matches!(
+            slow.write_all(&[0], TIMEOUTS.io),
+            Err(ServiceError::Disconnected)
+        ));
+        ping(&mut wait_client(&name));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn client_not_reading_responses_releases_its_slot() {
+        let name = unique_pipe_name("NoRead");
+        let server = serve_clients(&name, 1, 2);
+        let mut blocked = wait_client(&name);
+        ping(&mut blocked);
+        // Requests fit in the input buffer, but the replies exceed the output
+        // buffer. Leave the client open and never read those replies.
+        let request = encode_request(&Request::GetSettings { v: 1, id: 2 }).unwrap();
+        let requests = request.repeat(1024);
+        assert!(requests.len() < 64 * 1024);
+        blocked.write_all(&requests, TIMEOUTS.io).unwrap();
+        assert_busy(&name);
+        ping(&mut wait_client(&name));
+        server.join().unwrap();
     }
 
     #[test]
@@ -377,7 +750,7 @@ mod tests {
             assert!(matches!(response, Response::Pong { id: 1, .. }));
         });
     }
-    fn open_client(name: &str) -> Result<OwnedHandle, ServiceError> {
+    fn open_client(name: &str) -> Result<Pipe, ServiceError> {
         let wide = wide_null(name);
         // SAFETY: `wide` is NUL-terminated. The returned handle is owned by the caller.
         let handle = unsafe {
@@ -387,33 +760,43 @@ mod tests {
                 FILE_SHARE_MODE(0),
                 None,
                 OPEN_EXISTING,
-                FILE_ATTRIBUTE_NORMAL,
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED,
                 None,
             )
         }
         .map_err(|err| ServiceError::Windows(err.to_string()))?;
-        Ok(unsafe { OwnedHandle::from_raw_handle(handle.0) })
+        Pipe::new(unsafe { OwnedHandle::from_raw_handle(handle.0) })
+    }
+
+    fn ping(pipe: &mut Pipe) {
+        let frame = encode_request(&Request::Ping { v: 1, id: 7 }).unwrap();
+        pipe.write_all(&frame, TIMEOUTS.io).unwrap();
+        assert!(matches!(
+            read_response(pipe).unwrap(),
+            Response::Pong { id: 7, .. }
+        ));
     }
 
     fn client_exchange(name: &str, request: &Request) -> Result<Response, ServiceError> {
-        let pipe = open_client(name)?;
-        write_all(&pipe, &encode_request(request)?)?;
-        read_response(&pipe)
+        let mut pipe = open_client(name)?;
+        pipe.write_all(&encode_request(request)?, TIMEOUTS.io)?;
+        read_response(&mut pipe)
     }
 
     fn exchange_payload(name: &str, payload: &[u8]) -> Result<Response, ServiceError> {
         let mut frame = Vec::with_capacity(4 + payload.len());
         frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         frame.extend_from_slice(payload);
-        let pipe = open_client(name)?;
-        write_all(&pipe, &frame)?;
-        read_response(&pipe)
+        let mut pipe = open_client(name)?;
+        pipe.write_all(&frame, TIMEOUTS.io)?;
+        read_response(&mut pipe)
     }
-    fn read_response(pipe: &OwnedHandle) -> Result<Response, ServiceError> {
+    fn read_response(pipe: &mut Pipe) -> Result<Response, ServiceError> {
         let mut decoder = FrameDecoder::new();
         let mut buf = [0u8; 4096];
+        let deadline = Instant::now() + TIMEOUTS.io;
         loop {
-            let read = read_some(pipe, &mut buf)?;
+            let read = pipe.read_some(&mut buf, deadline)?;
             if read == 0 {
                 return Err(ProtocolError::UnexpectedEof.into());
             }

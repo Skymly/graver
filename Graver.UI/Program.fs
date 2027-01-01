@@ -9,6 +9,7 @@ module Program =
     let buildAvaloniaApp () = 
         AppBuilder
             .Configure<App>()
+            .UsePlatformDetect()
             .WithInterFont()
 #if DEBUG
             .WithDeveloperTools()
@@ -17,4 +18,10 @@ module Program =
 
     [<EntryPoint; STAThread>]
     let main argv =
-        buildAvaloniaApp().StartWithClassicDesktopLifetime(argv)
+        if argv = [| "--start-service" |] then
+            try
+                LocalService.start().GetAwaiter().GetResult()
+                0
+            with _ -> 1
+        else
+            buildAvaloniaApp().StartWithClassicDesktopLifetime(argv)

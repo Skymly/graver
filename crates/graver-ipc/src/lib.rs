@@ -1,7 +1,8 @@
 //! Process boundary between the in-process text service and `graver-service`.
 //!
 //! Frames are a little-endian `u32` byte length followed by UTF-8 JSON.
-//! [`PIPE_NAME`] is the Win32 path. .NET NamedPipeClientStream uses [`PIPE_NAME_SHORT`].
+//! [`PIPE_NAME`] and [`PIPE_NAME_SHORT`] are the Win32 and .NET prefixes.
+//! Append `.<user SID>` for production, then `.Test.<id>` for isolated tests.
 //!
 
 use serde::{Deserialize, Serialize};
@@ -27,16 +28,72 @@ pub enum ProtocolError {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {
-    Ping { v: u32, id: u64 },
-    Reset { v: u32, id: u64 },
-    Deactivate { v: u32, id: u64 },
-    Key { v: u32, id: u64, key: KeyMessage },
+    Ping {
+        v: u32,
+        id: u64,
+    },
+    StartPinyin {
+        v: u32,
+        id: u64,
+    },
+    GetSettings {
+        v: u32,
+        id: u64,
+    },
+    SaveSettings {
+        v: u32,
+        id: u64,
+        settings: Settings,
+    },
+    ResetSettings {
+        v: u32,
+        id: u64,
+    },
+    LearningCount {
+        v: u32,
+        id: u64,
+    },
+    ClearLearning {
+        v: u32,
+        id: u64,
+    },
+    GetPhrases {
+        v: u32,
+        id: u64,
+    },
+    SavePhrases {
+        v: u32,
+        id: u64,
+        revision: u64,
+        source: String,
+    },
+    Reset {
+        v: u32,
+        id: u64,
+    },
+    Deactivate {
+        v: u32,
+        id: u64,
+    },
+    Key {
+        v: u32,
+        id: u64,
+        key: KeyMessage,
+    },
 }
 
 impl Request {
     pub fn version(&self) -> u32 {
         match self {
             Self::Ping { v, .. }
+            | Self::StartPinyin { v, .. }
+            | Self::GetSettings { v, .. }
+            | Self::SaveSettings { v, .. }
+            | Self::ResetSettings { v, .. }
+            | Self::LearningCount { v, .. }
+            | Self::ClearLearning { v, .. }
+            | Self::GetPhrases { v, .. }
+            | Self::SavePhrases { v, .. }
             | Self::Reset { v, .. }
             | Self::Deactivate { v, .. }
             | Self::Key { v, .. } => *v,
@@ -46,10 +103,50 @@ impl Request {
     pub fn id(&self) -> u64 {
         match self {
             Self::Ping { id, .. }
+            | Self::StartPinyin { id, .. }
+            | Self::GetSettings { id, .. }
+            | Self::SaveSettings { id, .. }
+            | Self::ResetSettings { id, .. }
+            | Self::LearningCount { id, .. }
+            | Self::ClearLearning { id, .. }
+            | Self::GetPhrases { id, .. }
+            | Self::SavePhrases { id, .. }
             | Self::Reset { id, .. }
             | Self::Deactivate { id, .. }
             | Self::Key { id, .. } => *id,
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Settings {
+    pub page_size: u8,
+    pub vertical: bool,
+    pub correct_gn: bool,
+    pub fuzzy_retroflex: bool,
+    #[serde(default)]
+    pub learn: bool,
+    #[serde(default)]
+    pub fixed_first: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            page_size: 5,
+            vertical: false,
+            correct_gn: false,
+            fuzzy_retroflex: false,
+            learn: false,
+            fixed_first: false,
+        }
+    }
+}
+
+impl Settings {
+    pub fn valid(&self) -> bool {
+        (3..=9).contains(&self.page_size)
     }
 }
 
@@ -77,6 +174,9 @@ pub enum KeyKindMessage {
     Right,
     Up,
     Down,
+    PageUp,
+    PageDown,
+    Delete,
     Digit { n: u8 },
     Other,
 }
@@ -91,6 +191,24 @@ pub struct CandidateMessage {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Response {
+    Learning {
+        v: u32,
+        id: u64,
+        count: usize,
+    },
+    Phrases {
+        v: u32,
+        id: u64,
+        revision: u64,
+        source: String,
+        recovered: bool,
+    },
+    Settings {
+        v: u32,
+        id: u64,
+        settings: Settings,
+        recovered: bool,
+    },
     Pong {
         v: u32,
         id: u64,
@@ -100,6 +218,16 @@ pub enum Response {
         id: u64,
         preedit: String,
         candidates: Vec<CandidateMessage>,
+        #[serde(default)]
+        selected: usize,
+        #[serde(default)]
+        page: usize,
+        #[serde(default)]
+        pages: usize,
+        #[serde(default)]
+        cursor: usize,
+        #[serde(default)]
+        vertical: bool,
         commit: Option<String>,
         consumed: bool,
     },

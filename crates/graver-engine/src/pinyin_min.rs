@@ -85,6 +85,10 @@ impl PinyinMin {
         Update {
             preedit: self.preedit.clone(),
             candidates: self.candidates(),
+            selected: 0,
+            page: 0,
+            pages: usize::from(self.matched_text().is_some()),
+            cursor: self.preedit.len(),
             commit,
             consumed,
         }

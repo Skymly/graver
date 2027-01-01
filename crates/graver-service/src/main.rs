@@ -1,6 +1,6 @@
 use graver_engine::Engine;
 use graver_ipc::PIPE_NAME;
-use graver_service::{ServiceError, serve_pipe, serve_stream};
+use graver_service::{ServiceError, serve_pipe, serve_stream, user_pipe_name};
 
 fn main() {
     if let Err(err) = run() {
@@ -24,7 +24,15 @@ fn run() -> Result<(), ServiceError> {
             let stdout = std::io::stdout();
             serve_stream(&mut Engine::new(), stdin.lock(), stdout.lock())
         }
-        Some("--pipe") | None => serve_pipe(PIPE_NAME),
+        Some("--pipe") | None => serve_pipe(&user_pipe_name()?),
+        Some("--test-instance") => {
+            let id = std::env::args()
+                .nth(2)
+                .and_then(|s| s.parse::<u32>().ok())
+                .ok_or(std::io::ErrorKind::InvalidInput)
+                .map_err(std::io::Error::from)?;
+            serve_pipe(&format!("{}.Test.{id}", user_pipe_name()?))
+        }
         Some(other) => {
             eprintln!("unknown argument: {other}");
             print_help();
@@ -39,12 +47,12 @@ fn print_help() {
 Graver service {version}
 
 Usage:
-  graver-service            Listen on {pipe}
+  graver-service            Listen on {pipe}.<SID>
   graver-service --stdio    Read the same frames from stdin
   graver-service --help
 
-Each connection has its own composition session. The current schema only
-buffers characters. This process does not register an input method.
+Each connection has its own composition session. Send start_pinyin for
+offline Chinese input. Legacy sessions buffer characters.
 ",
         version = env!("CARGO_PKG_VERSION"),
         pipe = PIPE_NAME

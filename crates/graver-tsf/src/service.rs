@@ -1,25 +1,34 @@
-//! In-process text service. It keeps one pipe connection while activated and
-//! turns service responses into composition edits. It does not register itself
-//! and does not show UI.
+//! TSF objects and the candidate window never leave the activating apartment.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
+use std::mem::ManuallyDrop;
+use std::rc::Rc;
+use std::sync::mpsc::Receiver;
+use std::time::{Duration, Instant};
 
 use windows::{
     Win32::{
-        Foundation::{LPARAM, WPARAM},
+        Foundation::{E_FAIL, E_INVALIDARG, LPARAM, RECT, WPARAM},
         UI::{
             Input::KeyboardAndMouse::{
-                GetKeyState, VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_MENU, VK_RETURN,
-                VK_RIGHT, VK_SHIFT, VK_SPACE, VK_UP,
+                GetKeyState, GetKeyboardState, ToUnicode, VK_BACK, VK_CAPITAL, VK_CONTROL,
+                VK_DELETE, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_OEM_1,
+                VK_OEM_4, VK_OEM_6, VK_OEM_7, VK_OEM_MINUS, VK_OEM_PLUS, VK_PRIOR, VK_RETURN,
+                VK_RIGHT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_UP,
             },
             TextServices::{
                 ITfComposition, ITfCompositionSink, ITfCompositionSink_Impl, ITfContext,
-                ITfContextComposition, ITfEditSession, ITfEditSession_Impl, ITfInsertAtSelection,
-                ITfKeyEventSink, ITfKeyEventSink_Impl, ITfKeystrokeMgr, ITfTextInputProcessor,
-                ITfTextInputProcessor_Impl, ITfTextInputProcessorEx, ITfTextInputProcessorEx_Impl,
-                ITfThreadMgr, TF_ES_READWRITE, TF_ES_SYNC, TF_IAS_NOQUERY,
+                ITfContextComposition, ITfDocumentMgr, ITfEditSession, ITfEditSession_Impl,
+                ITfInsertAtSelection, ITfKeyEventSink, ITfKeyEventSink_Impl, ITfKeystrokeMgr,
+                ITfRange, ITfSource, ITfTextInputProcessor, ITfTextInputProcessor_Impl,
+                ITfTextInputProcessorEx, ITfTextInputProcessorEx_Impl, ITfThreadMgr,
+                ITfThreadMgrEventSink, ITfThreadMgrEventSink_Impl, TF_AE_NONE, TF_ANCHOR_END,
+                TF_ANCHOR_START, TF_ES_READWRITE, TF_IAS_QUERYONLY, TF_INVALID_COOKIE,
+                TF_SD_READONLY, TF_SELECTION, TF_SELECTIONSTYLE, TF_TMF_SECUREMODE,
+                TF_TMF_UIELEMENTENABLEDONLY,
             },
+            WindowsAndMessaging::{ES_PASSWORD, GWL_STYLE, GetClassNameW, GetWindowLongW},
         },
     },
     core::{BOOL, Interface, Ref, implement},
@@ -27,139 +36,562 @@ use windows::{
 use windows_core::IUnknownImpl;
 
 use crate::{
-    client::Session,
-    decision::{KeyDecision, KeyModifiers, PreviewKey, decide_key, preview_eaten},
+    bridge::{Connection, Reply},
+    decision::{KeyDecision, KeyModifiers, PreviewKey, preview_eaten},
+    panel::Panel,
     protocol::{CompositionUpdate, KeyKind, KeyRequest, PIPE_NAME},
+    scope::Scope,
 };
 
+#[derive(Default, Debug, PartialEq, Eq)]
+enum Language {
+    #[default]
+    Chinese,
+    Finishing(String),
+    English,
+}
+
+#[derive(Default)]
 struct Shared {
-    pipe_name: String,
-    session: Mutex<Option<Session>>,
-    preedit: Mutex<String>,
-    client_id: AtomicU32,
-    advised: AtomicBool,
-    keystroke_mgr: AtomicUsize,
-    context: AtomicUsize,
-    composition: AtomicUsize,
+    client_id: Cell<u32>,
+    thread: RefCell<Option<ITfThreadMgr>>,
+    cookie: Cell<u32>,
+    context: RefCell<Option<ITfContext>>,
+    composition: RefCell<Option<ITfComposition>>,
+    panel: RefCell<Option<Rc<Panel>>>,
+    idle: RefCell<Option<Connection>>,
+    waiting: RefCell<Option<Receiver<Reply>>>,
+    queue: RefCell<VecDeque<KeyRequest>>,
+    pending: Cell<Option<KeyRequest>>,
+    last_try: Cell<Option<Instant>>,
+    erased_at: Cell<Option<Instant>>,
+    epoch: Cell<u64>,
+    active: Cell<bool>,
+    editing: Cell<bool>,
+    visible: RefCell<String>,
+    language: RefCell<Language>,
+    shift: Cell<bool>,
 }
 
 #[implement(
     ITfTextInputProcessor,
     ITfTextInputProcessorEx,
     ITfKeyEventSink,
+    ITfThreadMgrEventSink,
     ITfCompositionSink
 )]
 pub(crate) struct TextService {
-    shared: Arc<Shared>,
+    shared: Rc<Shared>,
+    _lease: crate::ModuleLease,
 }
 
 impl TextService {
     pub(crate) fn production() -> Self {
-        Self::new(PIPE_NAME)
-    }
-
-    pub(crate) fn new(pipe_name: impl Into<String>) -> Self {
         Self {
-            shared: Arc::new(Shared {
-                pipe_name: pipe_name.into(),
-                session: Mutex::new(None),
-                preedit: Mutex::new(String::new()),
-                client_id: AtomicU32::new(0),
-                advised: AtomicBool::new(false),
-                keystroke_mgr: AtomicUsize::new(0),
-                context: AtomicUsize::new(0),
-                composition: AtomicUsize::new(0),
-            }),
+            _lease: crate::ModuleLease::new(),
+            shared: Rc::default(),
         }
     }
+}
 
-    pub(crate) fn activate_session(&self) {
-        let mut slot = lock(&self.shared.session);
-        if slot.is_some() {
+impl Shared {
+    fn create_panel(self: &Rc<Self>, sink: ITfCompositionSink) -> windows_core::Result<Panel> {
+        let weak = Rc::downgrade(self);
+        let sink = sink.downgrade()?;
+        Panel::new(move |key| {
+            if let (Some(shared), Some(sink)) = (weak.upgrade(), sink.upgrade()) {
+                shared.notify(&sink, key);
+            }
+        })
+    }
+
+    fn panel(&self) -> Option<Rc<Panel>> {
+        self.panel.borrow().clone()
+    }
+
+    fn connect(&self) {
+        if self.waiting.borrow().is_some()
+            || self.idle.borrow().is_some()
+            || self
+                .last_try
+                .get()
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(250))
+        {
             return;
         }
-        if let Ok(session) = Session::connect(&self.shared.pipe_name) {
-            *slot = Some(session);
+        if let Some(panel) = self.panel() {
+            self.last_try.set(Some(Instant::now()));
+            self.waiting
+                .replace(Connection::new(PIPE_NAME).submit(panel.hwnd, None));
         }
     }
 
-    pub(crate) fn end_session(&self) {
-        let mut slot = lock(&self.shared.session);
-        if let Some(session) = slot.as_mut() {
-            let _ = session.deactivate();
+    fn reset(&self) {
+        if self.finishing() {
+            self.language.replace(Language::Chinese);
         }
-        *slot = None;
-        *lock(&self.shared.preedit) = String::new();
+        self.epoch.set(self.epoch.get().wrapping_add(1));
+        self.active.set(false);
+        self.editing.set(false);
+        self.visible.borrow_mut().clear();
+        self.pending.set(None);
+        self.waiting.take();
+        self.idle.take();
+        self.queue.borrow_mut().clear();
+        self.context.take();
+        self.last_try.set(None);
+        self.erased_at.set(None);
+        if let Some(panel) = self.panel() {
+            panel.hide();
+        }
     }
 
-    pub(crate) fn session_open(&self) -> bool {
-        lock(&self.shared.session).is_some()
-    }
-
-    pub(crate) fn handle_key(&self, key: KeyRequest) -> KeyDecision {
-        let modifiers = KeyModifiers {
-            ctrl: key.ctrl,
-            alt: key.alt,
+    fn pump(&self) -> bool {
+        if self.pending.get().is_some() || self.editing.get() {
+            return true;
+        }
+        let Some(key) = self.queue.borrow_mut().pop_front() else {
+            return true;
         };
-        let outcome = self.send_key(key);
-        let decision = decide_key(modifiers, outcome);
-        match &decision {
-            KeyDecision::UpdatePreedit(text) => *lock(&self.shared.preedit) = text.clone(),
-            KeyDecision::CommitAndEnd(_) | KeyDecision::ReturnToHost => {}
-        }
-        if matches!(decision, KeyDecision::CommitAndEnd(_)) {
-            *lock(&self.shared.preedit) = String::new();
-        }
-        decision
+        let (Some(connection), Some(panel)) = (self.idle.take(), self.panel()) else {
+            return false;
+        };
+        self.waiting
+            .replace(connection.submit(panel.hwnd, Some(key)));
+        self.pending.set(Some(key));
+        self.waiting.borrow().is_some()
     }
 
-    fn send_key(&self, key: KeyRequest) -> Result<CompositionUpdate, ()> {
-        let mut slot = lock(&self.shared.session);
-        let Some(session) = slot.as_mut() else {
-            return Err(());
-        };
-        match session.key(key) {
-            Ok(update) => Ok(update),
-            Err(_) => {
-                *slot = None;
-                Err(())
+    fn enqueue(&self, key: KeyRequest) -> bool {
+        if self.queue.borrow().len() >= 128 {
+            return false;
+        }
+        if matches!(key.kind, KeyKind::Char(_)) {
+            self.active.set(true);
+        } else if matches!(key.kind, KeyKind::Escape | KeyKind::Enter) {
+            self.active.set(false);
+        }
+        self.queue.borrow_mut().push_back(key);
+        self.pump()
+    }
+
+    fn accepts(&self, scope: Scope) -> bool {
+        match scope {
+            Scope::Allowed => true,
+            Scope::Unavailable => false,
+            Scope::Blocked => {
+                self.shift.set(false);
+                self.cancel();
+                false
             }
         }
+    }
+
+    fn finishing(&self) -> bool {
+        matches!(*self.language.borrow(), Language::Finishing(_))
+    }
+
+    fn toggle_language(&self) -> bool {
+        if self.finishing() {
+            return false;
+        }
+        if self.active.get()
+            && !self.enqueue(map_virtual_key(VK_RETURN.0.into(), false, false, false))
+        {
+            return false;
+        }
+        let mut language = self.language.borrow_mut();
+        *language = if self.pending.get().is_some() || self.editing.get() {
+            Language::Finishing(String::new())
+        } else if *language == Language::English {
+            Language::Chinese
+        } else {
+            Language::English
+        };
+        true
+    }
+
+    fn defer_literal(&self, text: &str) -> bool {
+        let mut language = self.language.borrow_mut();
+        let Language::Finishing(tail) = &mut *language else {
+            return false;
+        };
+        if tail.len() + text.len() > 512 {
+            return false;
+        }
+        tail.push_str(text);
+        true
+    }
+
+    // Invoked only after the host has closed the old composition range. The
+    // buffered English text goes into a separate insertion, never through IPC.
+    fn after_commit(&self) -> Option<String> {
+        if !self.queue.borrow().is_empty() || !self.finishing() {
+            return None;
+        }
+        let Language::Finishing(tail) = self.language.replace(Language::English) else {
+            return None;
+        };
+        Some(tail)
+    }
+
+    fn notify(self: &Rc<Self>, sink: &ITfCompositionSink, click: Option<KeyKind>) {
+        if let Some(kind) = click {
+            if self.active.get() && self.pending.get().is_none() && !self.editing.get() {
+                self.enqueue(KeyRequest {
+                    kind,
+                    shift: false,
+                    ctrl: false,
+                    alt: false,
+                });
+            }
+            return;
+        }
+        let reply = self
+            .waiting
+            .borrow()
+            .as_ref()
+            .and_then(|rx| rx.try_recv().ok());
+        let Some(Reply {
+            connection,
+            decision,
+            update,
+        }) = reply
+        else {
+            return;
+        };
+        self.waiting.take();
+        let key = self.pending.take();
+        if connection.session_open() {
+            self.idle.replace(Some(connection));
+        }
+        let Some(mut decision) = decision else { return };
+        if key.is_some_and(|key| key.kind == KeyKind::Backspace)
+            && update.consumed
+            && update.preedit.is_empty()
+        {
+            self.erased_at.set(Some(Instant::now()));
+        }
+        if decision == KeyDecision::ReturnToHost {
+            // This key has already been accepted by TSF. Preserve printable
+            // input if the peer died while it was in flight, never replay it.
+            let literal = match key.map(|k| k.kind) {
+                Some(KeyKind::Char(ch)) => Some(ch.to_string()),
+                Some(KeyKind::Space) => Some(" ".to_owned()),
+                Some(KeyKind::Digit(n)) => Some(n.to_string()),
+                _ => None,
+            };
+            if self.idle.borrow().is_some()
+                && literal.is_none()
+                && !(self.finishing() && self.queue.borrow().is_empty())
+            {
+                // A repeated editing key can be queued before the preceding
+                // backspace reply tells the apartment that the code is empty.
+                if self.queue.borrow().is_empty() && update.preedit.is_empty() {
+                    self.active.set(false);
+                    self.context.take();
+                }
+                if !self.pump() {
+                    self.cancel();
+                }
+                return;
+            }
+            let mut fallback = self.visible.take();
+            fallback.push_str(&literal.unwrap_or_default());
+            if self.idle.borrow().is_none() {
+                for queued in self.queue.borrow_mut().drain(..) {
+                    match queued.kind {
+                        KeyKind::Char(ch) => fallback.push(ch),
+                        KeyKind::Space => fallback.push(' '),
+                        KeyKind::Digit(n) => fallback.push(char::from(b'0' + n)),
+                        _ => {}
+                    }
+                }
+            }
+            decision = KeyDecision::CommitAndEnd(fallback);
+        }
+        let context = self.context.borrow().clone();
+        let Some(context) = context else { return };
+        let thread = self.thread.borrow().clone();
+        let focused =
+            thread.and_then(|tm| unsafe { tm.GetFocus().and_then(|doc| doc.GetTop()).ok() });
+        if focused.as_ref() != Some(&context) {
+            self.cancel();
+            return;
+        }
+        self.editing.set(true);
+        let edit: ITfEditSession = ApplyEdit {
+            context: context.clone(),
+            shared: self.clone(),
+            sink: sink.clone(),
+            epoch: self.epoch.get(),
+            decision,
+            update,
+        }
+        .into();
+        let result =
+            unsafe { context.RequestEditSession(self.client_id.get(), &edit, TF_ES_READWRITE) };
+        if result.and_then(|hr| hr.ok()).is_err() {
+            self.cancel();
+        }
+    }
+
+    fn cancel(&self) {
+        self.end_composition(true);
+    }
+
+    fn end_composition(&self, discard: bool) {
+        let context = self.context.take();
+        let composition = self.composition.take();
+        self.reset();
+        if let (Some(context), Some(composition)) = (context, composition) {
+            let edit: ITfEditSession = EndEdit {
+                composition,
+                discard,
+                _lease: crate::ModuleLease::new(),
+            }
+            .into();
+            unsafe {
+                let _ = context.RequestEditSession(self.client_id.get(), &edit, TF_ES_READWRITE);
+            }
+        }
+    }
+}
+
+#[implement(ITfEditSession)]
+struct EndEdit {
+    composition: ITfComposition,
+    discard: bool,
+    _lease: crate::ModuleLease,
+}
+
+impl ITfEditSession_Impl for EndEdit_Impl {
+    fn DoEditSession(&self, ec: u32) -> windows_core::Result<()> {
+        crate::com(|| unsafe {
+            if self.discard {
+                self.composition.GetRange()?.SetText(ec, 0, &[])?;
+            }
+            self.composition.EndComposition(ec)
+        })
+    }
+}
+
+impl TextService_Impl {
+    fn lose_focus(&self) {
+        self.shared.shift.set(false);
+        self.shared.erased_at.set(None);
+        if self.shared.context.borrow().is_some() {
+            self.shared.cancel();
+        }
+    }
+
+    fn guard_backspace(&self, key: &KeyRequest, lparam: LPARAM) -> bool {
+        key.kind == KeyKind::Backspace
+            && lparam.0 & (1 << 30) != 0
+            && !self.shared.active.get()
+            && self
+                .shared
+                .erased_at
+                .get()
+                .is_some_and(|at| at.elapsed() < Duration::from_millis(500))
+    }
+
+    fn wants(
+        &self,
+        context: Option<&ITfContext>,
+        key: &KeyRequest,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> bool {
+        if key.ctrl || key.alt || key_down(VK_LWIN.0) || key_down(VK_RWIN.0) {
+            return false;
+        }
+        if self.shared.finishing() {
+            return self.ready_for_input(context)
+                && self.shared.finishing()
+                && printable(wparam, lparam).is_some();
+        }
+        if key.shift
+            || *self.shared.language.borrow() == Language::English
+            || unsafe { GetKeyState(i32::from(VK_CAPITAL.0)) } & 1 != 0
+            || !self.ready_for_input(context)
+        {
+            return false;
+        }
+        self.guard_backspace(key, lparam)
+            || preview_eaten(
+                true,
+                !self.shared.active.get(),
+                preview_kind(key),
+                KeyModifiers {
+                    ctrl: key.ctrl,
+                    alt: key.alt,
+                },
+            )
+    }
+
+    fn can_toggle_language(&self, context: Option<&ITfContext>) -> bool {
+        self.shared.shift.get()
+            && !self.shared.finishing()
+            && !key_down(VK_CONTROL.0)
+            && !key_down(VK_MENU.0)
+            && !key_down(VK_LWIN.0)
+            && !key_down(VK_RWIN.0)
+            && self.ready_for_input(context)
+    }
+
+    fn ready_for_input(&self, context: Option<&ITfContext>) -> bool {
+        let Some(context) = context else { return false };
+        if self
+            .shared
+            .context
+            .borrow()
+            .as_ref()
+            .is_some_and(|c| c != context)
+        {
+            self.lose_focus();
+        }
+        if !editable(context) {
+            self.lose_focus();
+            return false;
+        }
+        if !self.shared.editing.get()
+            && self
+                .shared
+                .idle
+                .borrow()
+                .as_ref()
+                .is_some_and(|c| !c.peer_connected())
+        {
+            // Release the existing range in place. This key still belongs to
+            // the host, even if the asynchronous reconnect succeeds immediately.
+            self.shared.end_composition(false);
+            self.shared.connect();
+            return false;
+        }
+        self.shared.connect();
+        self.shared.idle.borrow().is_some() || self.shared.pending.get().is_some()
+    }
+}
+
+fn editable(context: &ITfContext) -> bool {
+    unsafe {
+        if !context
+            .GetStatus()
+            .is_ok_and(|s| s.dwDynamicFlags & TF_SD_READONLY == 0)
+        {
+            return false;
+        }
+        if let Ok(hwnd) = context.GetActiveView().and_then(|view| view.GetWnd()) {
+            let mut class = [0u16; 64];
+            let len = GetClassNameW(hwnd, &mut class);
+            if len > 0
+                && String::from_utf16_lossy(&class[..len as usize])
+                    .to_ascii_lowercase()
+                    .contains("edit")
+                && GetWindowLongW(hwnd, GWL_STYLE) & ES_PASSWORD != 0
+            {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+impl ITfThreadMgrEventSink_Impl for TextService_Impl {
+    fn OnInitDocumentMgr(&self, _: Ref<ITfDocumentMgr>) -> windows_core::Result<()> {
+        crate::com(|| Ok(()))
+    }
+    fn OnUninitDocumentMgr(&self, _: Ref<ITfDocumentMgr>) -> windows_core::Result<()> {
+        crate::com(|| Ok(()))
+    }
+    fn OnSetFocus(
+        &self,
+        new: Ref<ITfDocumentMgr>,
+        old: Ref<ITfDocumentMgr>,
+    ) -> windows_core::Result<()> {
+        crate::com(|| {
+            if new.as_ref() != old.as_ref() {
+                self.lose_focus();
+                if !new.is_null() {
+                    self.shared.connect();
+                }
+            }
+            Ok(())
+        })
+    }
+    fn OnPushContext(&self, _: Ref<ITfContext>) -> windows_core::Result<()> {
+        crate::com(|| {
+            self.lose_focus();
+            self.shared.connect();
+            Ok(())
+        })
+    }
+    fn OnPopContext(&self, context: Ref<ITfContext>) -> windows_core::Result<()> {
+        crate::com(|| {
+            if self.shared.context.borrow().as_ref() == context.as_ref() {
+                self.lose_focus();
+                self.shared.connect();
+            };
+            Ok(())
+        })
     }
 }
 
 impl ITfTextInputProcessor_Impl for TextService_Impl {
     fn Activate(&self, ptim: Ref<ITfThreadMgr>, tid: u32) -> windows_core::Result<()> {
-        self.shared.client_id.store(tid, Ordering::SeqCst);
-        self.activate_session();
-        if let Some(thread_mgr) = ptim.as_ref() {
-            // A failed advise must not pop a dialog. Keys simply will not arrive.
-            if let Ok(mgr) = thread_mgr.cast::<ITfKeystrokeMgr>() {
-                let sink = self.to_interface::<ITfKeyEventSink>();
-                // SAFETY: `sink` is this text service. AdviseKeyEventSink AddRefs it.
-                if unsafe { mgr.AdviseKeyEventSink(tid, &sink, true) }.is_ok() {
-                    store_interface(&self.shared.keystroke_mgr, Some(mgr));
-                    self.shared.advised.store(true, Ordering::SeqCst);
-                }
+        crate::com(|| {
+            let thread = ptim.as_ref().ok_or(E_INVALIDARG)?;
+            if self.shared.thread.borrow().is_some() {
+                return Err(E_FAIL.into());
             }
-        }
-        Ok(())
+            let mgr = thread.cast::<ITfKeystrokeMgr>()?;
+            let source = thread.cast::<ITfSource>()?;
+            let panel = self.shared.create_panel(self.to_interface())?;
+            let events = self.to_interface::<ITfThreadMgrEventSink>();
+            let cookie = unsafe { source.AdviseSink(&ITfThreadMgrEventSink::IID, &events)? };
+            if let Err(err) = unsafe {
+                mgr.AdviseKeyEventSink(tid, &self.to_interface::<ITfKeyEventSink>(), true)
+            } {
+                unsafe {
+                    let _ = source.UnadviseSink(cookie);
+                }
+                return Err(err);
+            }
+            self.shared.client_id.set(tid);
+            self.shared.cookie.set(cookie);
+            self.shared.thread.replace(Some(thread.clone()));
+            self.shared.panel.replace(Some(Rc::new(panel)));
+            #[cfg(test)]
+            crate::desktop_test::SINK
+                .with(|slot| slot.replace(Some(self.to_interface::<ITfKeyEventSink>())));
+            self.shared.connect();
+            Ok(())
+        })
     }
 
     fn Deactivate(&self) -> windows_core::Result<()> {
-        let tid = self.shared.client_id.load(Ordering::SeqCst);
-        if self.shared.advised.swap(false, Ordering::SeqCst)
-            && let Some(mgr) = load_interface::<ITfKeystrokeMgr>(&self.shared.keystroke_mgr)
-        {
-            // SAFETY: `mgr` is the keystroke manager stored during Activate.
-            unsafe { mgr.UnadviseKeyEventSink(tid).ok() };
-        }
-        store_interface::<ITfKeystrokeMgr>(&self.shared.keystroke_mgr, None);
-        self.end_composition_best_effort();
-        self.end_session();
-        store_interface::<ITfContext>(&self.shared.context, None);
-        store_interface::<ITfComposition>(&self.shared.composition, None);
-        Ok(())
+        crate::com(|| {
+            #[cfg(test)]
+            crate::desktop_test::SINK.with(|slot| slot.take());
+            if let Some(thread) = self.shared.thread.take() {
+                if let Ok(source) = thread.cast::<ITfSource>() {
+                    unsafe {
+                        let _ = source.UnadviseSink(self.shared.cookie.replace(TF_INVALID_COOKIE));
+                    }
+                }
+                if let Ok(mgr) = thread.cast::<ITfKeystrokeMgr>() {
+                    unsafe {
+                        let _ = mgr.UnadviseKeyEventSink(self.shared.client_id.get());
+                    }
+                }
+            }
+            self.shared.cancel();
+            self.shared.panel.take();
+            self.shared.language.replace(Language::Chinese);
+            self.shared.shift.set(false);
+            Ok(())
+        })
     }
 }
 
@@ -168,69 +600,130 @@ impl ITfTextInputProcessorEx_Impl for TextService_Impl {
         &self,
         ptim: Ref<ITfThreadMgr>,
         tid: u32,
-        _dwflags: u32,
+        dwflags: u32,
     ) -> windows_core::Result<()> {
-        ITfTextInputProcessor_Impl::Activate(self, ptim, tid)
+        crate::com(|| {
+            if dwflags & (TF_TMF_SECUREMODE | TF_TMF_UIELEMENTENABLEDONLY) != 0 {
+                return Ok(());
+            }
+            ITfTextInputProcessor_Impl::Activate(self, ptim, tid)
+        })
     }
 }
 
 impl ITfKeyEventSink_Impl for TextService_Impl {
-    fn OnSetFocus(&self, _fforeground: BOOL) -> windows_core::Result<()> {
-        Ok(())
+    fn OnSetFocus(&self, foreground: BOOL) -> windows_core::Result<()> {
+        crate::com(|| {
+            if foreground.as_bool() {
+                self.shared.connect();
+            } else {
+                self.lose_focus();
+            }
+            Ok(())
+        })
     }
 
     fn OnTestKeyDown(
         &self,
-        _pic: Ref<ITfContext>,
+        pic: Ref<ITfContext>,
         wparam: WPARAM,
-        _lparam: LPARAM,
+        lparam: LPARAM,
     ) -> windows_core::Result<BOOL> {
-        let key = current_key(wparam.0 as u32);
-        let eaten = preview_eaten(
-            self.session_open(),
-            lock(&self.shared.preedit).is_empty(),
-            preview_kind(&key),
-            KeyModifiers {
-                ctrl: key.ctrl,
-                alt: key.alt,
-            },
-        );
-        Ok(eaten.into())
+        crate::com(|| {
+            let key = current_key(wparam.0 as u32);
+            if lparam.0 & (1 << 30) == 0 {
+                self.shared.erased_at.set(None);
+                self.shared.shift.set(
+                    wparam.0 == VK_SHIFT.0 as usize
+                        && !key.ctrl
+                        && !key.alt
+                        && !key_down(VK_LWIN.0)
+                        && !key_down(VK_RWIN.0)
+                        && self.ready_for_input(pic.as_ref()),
+                );
+            }
+            Ok(self.wants(pic.as_ref(), &key, wparam, lparam).into())
+        })
     }
 
     fn OnTestKeyUp(
         &self,
-        _pic: Ref<ITfContext>,
-        _wparam: WPARAM,
+        pic: Ref<ITfContext>,
+        wparam: WPARAM,
         _lparam: LPARAM,
     ) -> windows_core::Result<BOOL> {
-        Ok(false.into())
+        crate::com(|| {
+            Ok((wparam.0 == VK_SHIFT.0 as usize && self.can_toggle_language(pic.as_ref())).into())
+        })
     }
 
     fn OnKeyDown(
         &self,
         pic: Ref<ITfContext>,
         wparam: WPARAM,
-        _lparam: LPARAM,
+        lparam: LPARAM,
     ) -> windows_core::Result<BOOL> {
-        if let Some(context) = pic.as_ref() {
-            store_interface(&self.shared.context, Some(context.clone()));
-        }
-        let decision = self.handle_key(current_key(wparam.0 as u32));
-        let eaten = match decision {
-            KeyDecision::ReturnToHost => false,
-            other => self.apply_decision(pic.as_ref(), other).is_ok(),
-        };
-        Ok(eaten.into())
+        crate::com(|| {
+            let key = current_key(wparam.0 as u32);
+            if !self.wants(pic.as_ref(), &key, wparam, lparam) {
+                return Ok(false.into());
+            }
+            if self.guard_backspace(&key, lparam) {
+                return Ok(true.into());
+            }
+            let Some(context) = pic.as_ref() else {
+                return Ok(false.into());
+            };
+            let epoch = self.shared.epoch.get();
+            let scope = crate::scope::check(context, self.shared.client_id.get());
+            // RequestEditSession can reenter the apartment and change focus or
+            // finish the language switch before this dispatch resumes.
+            if epoch != self.shared.epoch.get() || !self.shared.accepts(scope) {
+                return Ok(false.into());
+            }
+            if self.shared.finishing() {
+                return Ok(printable(wparam, lparam)
+                    .is_some_and(|s| self.shared.defer_literal(&s))
+                    .into());
+            }
+            if *self.shared.language.borrow() == Language::English {
+                return Ok(false.into());
+            }
+            self.shared.context.replace(Some(context.clone()));
+            let eaten = self.shared.enqueue(key);
+            if !eaten {
+                self.lose_focus();
+            }
+            Ok(eaten.into())
+        })
     }
 
     fn OnKeyUp(
         &self,
-        _pic: Ref<ITfContext>,
-        _wparam: WPARAM,
+        pic: Ref<ITfContext>,
+        wparam: WPARAM,
         _lparam: LPARAM,
     ) -> windows_core::Result<BOOL> {
-        Ok(false.into())
+        crate::com(|| {
+            if wparam.0 != VK_SHIFT.0 as usize {
+                return Ok(false.into());
+            }
+            let toggle = self.can_toggle_language(pic.as_ref());
+            self.shared.shift.set(false);
+            if !toggle
+                || !pic.as_ref().is_some_and(|context| {
+                    self.shared
+                        .accepts(crate::scope::check(context, self.shared.client_id.get()))
+                })
+            {
+                return Ok(false.into());
+            }
+            if !self.shared.toggle_language() {
+                self.lose_focus();
+                return Ok(false.into());
+            }
+            Ok(true.into())
+        })
     }
 
     fn OnPreservedKey(
@@ -238,7 +731,7 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
         _pic: Ref<ITfContext>,
         _rguid: *const windows_core::GUID,
     ) -> windows_core::Result<BOOL> {
-        Ok(false.into())
+        crate::com(|| Ok(false.into()))
     }
 }
 
@@ -246,78 +739,70 @@ impl ITfCompositionSink_Impl for TextService_Impl {
     fn OnCompositionTerminated(
         &self,
         _ecwrite: u32,
-        _pcomposition: Ref<ITfComposition>,
+        composition: Ref<ITfComposition>,
     ) -> windows_core::Result<()> {
-        store_interface::<ITfComposition>(&self.shared.composition, None);
-        *lock(&self.shared.preedit) = String::new();
-        Ok(())
-    }
-}
-
-impl TextService_Impl {
-    fn apply_decision(
-        &self,
-        context: Option<&ITfContext>,
-        decision: KeyDecision,
-    ) -> windows_core::Result<()> {
-        let Some(context) = context else {
-            return Err(windows::core::Error::from(
-                windows::Win32::Foundation::E_POINTER,
-            ));
-        };
-        let edit: ITfEditSession = ApplyEdit {
-            context: context.clone(),
-            shared: Arc::clone(&self.shared),
-            sink: self.to_interface::<ITfCompositionSink>(),
-            decision,
-        }
-        .into();
-        let tid = self.shared.client_id.load(Ordering::SeqCst);
-        // SAFETY: `edit` stays alive for the synchronous edit session. A failure
-        // is returned to the key sink, which then gives the key back. No dialog.
-        let hr = unsafe { context.RequestEditSession(tid, &edit, TF_ES_SYNC | TF_ES_READWRITE)? };
-        hr.ok()
-    }
-
-    fn end_composition_best_effort(&self) {
-        let Some(context) = load_interface::<ITfContext>(&self.shared.context) else {
-            return;
-        };
-        let edit: ITfEditSession = ApplyEdit {
-            context: context.clone(),
-            shared: Arc::clone(&self.shared),
-            sink: self.to_interface::<ITfCompositionSink>(),
-            decision: KeyDecision::UpdatePreedit(String::new()),
-        }
-        .into();
-        let tid = self.shared.client_id.load(Ordering::SeqCst);
-        // SAFETY: best-effort cleanup during Deactivate. Errors are ignored.
-        unsafe {
-            let _ = context.RequestEditSession(tid, &edit, TF_ES_SYNC | TF_ES_READWRITE);
-        }
+        crate::com(|| {
+            if composition.as_ref().is_some()
+                && self.shared.composition.borrow().as_ref() == composition.as_ref()
+            {
+                self.shared.composition.take();
+                self.shared.reset();
+                self.shared.connect();
+            }
+            Ok(())
+        })
     }
 }
 
 #[implement(ITfEditSession)]
 struct ApplyEdit {
     context: ITfContext,
-    shared: Arc<Shared>,
+    shared: Rc<Shared>,
     sink: ITfCompositionSink,
     decision: KeyDecision,
+    update: CompositionUpdate,
+    epoch: u64,
 }
 
 impl ITfEditSession_Impl for ApplyEdit_Impl {
     fn DoEditSession(&self, ec: u32) -> windows_core::Result<()> {
-        match &self.decision {
-            KeyDecision::ReturnToHost => Ok(()),
-            KeyDecision::UpdatePreedit(text) if text.is_empty() => {
-                clear_composition(ec, &self.shared)
+        crate::com(|| {
+            if self.epoch != self.shared.epoch.get() {
+                return Ok(());
             }
-            KeyDecision::UpdatePreedit(text) => {
-                set_preedit(ec, &self.context, &self.shared, &self.sink, text)
+            let mut result = match &self.decision {
+                KeyDecision::ReturnToHost => Ok(()),
+                KeyDecision::UpdatePreedit(text) if text.is_empty() => {
+                    finish(ec, &self.context, &self.shared, "")
+                }
+                KeyDecision::UpdatePreedit(_) => {
+                    set_preedit(ec, &self.context, &self.shared, &self.sink, &self.update)
+                }
+                KeyDecision::CommitAndEnd(text) => finish(ec, &self.context, &self.shared, text),
+            };
+            if result.is_ok()
+                && self.epoch == self.shared.epoch.get()
+                && self.update.preedit.is_empty()
+                && let Some(tail) = self.shared.after_commit()
+                && !tail.is_empty()
+            {
+                result = finish(ec, &self.context, &self.shared, &tail);
             }
-            KeyDecision::CommitAndEnd(text) => commit_text(ec, &self.context, &self.shared, text),
-        }
+            if self.epoch == self.shared.epoch.get() {
+                self.shared.editing.set(false);
+                self.shared.visible.replace(self.update.preedit.clone());
+                if self.shared.queue.borrow().is_empty() {
+                    self.shared.active.set(!self.update.preedit.is_empty());
+                    if !self.shared.active.get() {
+                        self.shared.context.take();
+                    }
+                }
+                if result.is_err() || self.shared.idle.borrow().is_none() || !self.shared.pump() {
+                    self.shared.cancel();
+                }
+            }
+            result
+        })
     }
 }
 
@@ -326,47 +811,89 @@ fn set_preedit(
     context: &ITfContext,
     shared: &Shared,
     sink: &ITfCompositionSink,
-    text: &str,
+    update: &CompositionUpdate,
 ) -> windows_core::Result<()> {
-    if let Some(composition) = load_interface::<ITfComposition>(&shared.composition) {
-        let range = unsafe { composition.GetRange() }?;
-        // SAFETY: `ec` is the edit cookie for this session, and `range` belongs to it.
-        unsafe { range.SetText(ec, 0, &utf16(text)) }?;
-        return Ok(());
+    let current = shared.composition.borrow().clone();
+    let composition = if let Some(current) = current {
+        current
+    } else {
+        let insert = context.cast::<ITfInsertAtSelection>()?;
+        // Query before mutation: NOQUERY returns a null range and cannot be
+        // used to start a composition. A rejected start must not insert text.
+        let range = unsafe { insert.InsertTextAtSelection(ec, TF_IAS_QUERYONLY, &[]) }?;
+        let site = context.cast::<ITfContextComposition>()?;
+        let created = unsafe { site.StartComposition(ec, &range, sink) }?;
+        shared.composition.replace(Some(created.clone()));
+        created
+    };
+    let range = unsafe { composition.GetRange()? };
+    unsafe { range.SetText(ec, 0, &utf16(&update.preedit))? };
+    let caret = unsafe { range.Clone()? };
+    let mut shifted = 0;
+    unsafe {
+        caret.ShiftStart(ec, update.cursor as i32, &mut shifted, std::ptr::null())?;
+        caret.Collapse(ec, TF_ANCHOR_START)?;
     }
-    let insert = context.cast::<ITfInsertAtSelection>()?;
-    // SAFETY: insert the preedit at the selection and start a composition over it.
-    let range = unsafe { insert.InsertTextAtSelection(ec, TF_IAS_NOQUERY, &utf16(text)) }?;
-    let site = context.cast::<ITfContextComposition>()?;
-    let composition = unsafe { site.StartComposition(ec, &range, sink) }?;
-    store_interface(&shared.composition, Some(composition));
+    set_selection(ec, context, &caret)?;
+    if let Some(panel) = shared.panel()
+        && let Ok(view) = unsafe { context.GetActiveView() }
+    {
+        let mut rect = RECT::default();
+        let mut clipped = BOOL::default();
+        if unsafe { view.GetTextExt(ec, &caret, &mut rect, &mut clipped) }.is_err()
+            || rect.bottom <= rect.top
+        {
+            if let Ok(area) = unsafe { view.GetScreenExt() } {
+                rect = RECT {
+                    bottom: area.top.saturating_add(24),
+                    ..area
+                };
+            } else {
+                panel.hide();
+                return Ok(());
+            }
+        }
+        panel.show(rect, update);
+    }
     Ok(())
 }
 
-fn commit_text(
-    ec: u32,
-    context: &ITfContext,
-    shared: &Shared,
-    text: &str,
-) -> windows_core::Result<()> {
-    if let Some(composition) = take_interface::<ITfComposition>(&shared.composition) {
-        let range = unsafe { composition.GetRange() }?;
-        unsafe { range.SetText(ec, 0, &utf16(text)) }?;
-        unsafe { composition.EndComposition(ec) }?;
-        return Ok(());
+fn finish(ec: u32, context: &ITfContext, shared: &Shared, text: &str) -> windows_core::Result<()> {
+    if let Some(panel) = shared.panel() {
+        panel.hide();
     }
-    let insert = context.cast::<ITfInsertAtSelection>()?;
-    unsafe { insert.InsertTextAtSelection(ec, TF_IAS_NOQUERY, &utf16(text)) }?;
+    if let Some(composition) = shared.composition.take() {
+        let range = unsafe { composition.GetRange() }?;
+        unsafe {
+            let result = range.SetText(ec, 0, &utf16(text));
+            composition.EndComposition(ec)?;
+            result?;
+            range.Collapse(ec, TF_ANCHOR_END)?;
+        }
+        return set_selection(ec, context, &range);
+    }
+    if !text.is_empty() {
+        let insert = context.cast::<ITfInsertAtSelection>()?;
+        let range = unsafe { insert.InsertTextAtSelection(ec, Default::default(), &utf16(text))? };
+        unsafe { range.Collapse(ec, TF_ANCHOR_END)? };
+        set_selection(ec, context, &range)?;
+    }
     Ok(())
 }
 
-fn clear_composition(ec: u32, shared: &Shared) -> windows_core::Result<()> {
-    if let Some(composition) = take_interface::<ITfComposition>(&shared.composition) {
-        let range = unsafe { composition.GetRange() }?;
-        unsafe { range.SetText(ec, 0, &[]) }?;
-        unsafe { composition.EndComposition(ec) }?;
+fn set_selection(ec: u32, context: &ITfContext, range: &ITfRange) -> windows_core::Result<()> {
+    let mut selection = TF_SELECTION {
+        range: ManuallyDrop::new(Some(range.clone())),
+        style: TF_SELECTIONSTYLE {
+            ase: TF_AE_NONE,
+            fInterimChar: false.into(),
+        },
+    };
+    let result = unsafe { context.SetSelection(ec, std::slice::from_ref(&selection)) };
+    unsafe {
+        ManuallyDrop::drop(&mut selection.range);
     }
-    Ok(())
+    result
 }
 
 pub(crate) fn map_virtual_key(vk: u32, shift: bool, ctrl: bool, alt: bool) -> KeyRequest {
@@ -380,6 +907,17 @@ pub(crate) fn map_virtual_key(vk: u32, shift: bool, ctrl: bool, alt: bool) -> Ke
         value if value == u32::from(VK_RIGHT.0) => KeyKind::Right,
         value if value == u32::from(VK_UP.0) => KeyKind::Up,
         value if value == u32::from(VK_DOWN.0) => KeyKind::Down,
+        value if value == u32::from(VK_OEM_1.0) => KeyKind::Down,
+        value if value == u32::from(VK_OEM_4.0) => KeyKind::Char('['),
+        value if value == u32::from(VK_OEM_6.0) => KeyKind::Char(']'),
+        value if value == u32::from(VK_OEM_7.0) => KeyKind::Char('\''),
+        value if value == u32::from(VK_DELETE.0) => KeyKind::Delete,
+        value if value == u32::from(VK_PRIOR.0) || value == u32::from(VK_OEM_MINUS.0) => {
+            KeyKind::PageUp
+        }
+        value if value == u32::from(VK_NEXT.0) || value == u32::from(VK_OEM_PLUS.0) => {
+            KeyKind::PageDown
+        }
         value if (0x30..=0x39).contains(&value) => KeyKind::Digit((value - 0x30) as u8),
         value if (0x41..=0x5A).contains(&value) => {
             let ascii = value as u8;
@@ -409,6 +947,24 @@ fn current_key(vk: u32) -> KeyRequest {
     )
 }
 
+fn printable(wparam: WPARAM, lparam: LPARAM) -> Option<String> {
+    let mut state = [0; 256];
+    let mut text = [0; 8];
+    // Bit 2 prevents preview from changing the keyboard's dead-key state.
+    let count = unsafe {
+        GetKeyboardState(&mut state).ok()?;
+        ToUnicode(
+            wparam.0 as u32,
+            (lparam.0 as u32 >> 16) & 0xff,
+            Some(&state),
+            &mut text,
+            4,
+        )
+    };
+    let value = String::from_utf16(text.get(..usize::try_from(count).ok()?)?).ok()?;
+    (!value.is_empty() && !value.chars().any(char::is_control)).then_some(value)
+}
+
 fn key_down(vk: u16) -> bool {
     // SAFETY: GetKeyState only reads the calling thread's keyboard state.
     let state = unsafe { GetKeyState(i32::from(vk)) };
@@ -417,6 +973,15 @@ fn key_down(vk: u16) -> bool {
 
 fn preview_kind(key: &KeyRequest) -> PreviewKey {
     match key.kind {
+        KeyKind::Char('\'' | '[' | ']')
+        | KeyKind::Up
+        | KeyKind::Down
+        | KeyKind::Left
+        | KeyKind::Right
+        | KeyKind::Digit(0..=9)
+        | KeyKind::PageUp
+        | KeyKind::PageDown
+        | KeyKind::Delete => PreviewKey::Editing,
         KeyKind::Char(_) => PreviewKey::Char,
         KeyKind::Backspace => PreviewKey::Backspace,
         KeyKind::Escape => PreviewKey::Escape,
@@ -430,59 +995,12 @@ fn utf16(text: &str) -> Vec<u16> {
     text.encode_utf16().collect()
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|err| err.into_inner())
-}
-
-fn store_interface<T: Interface>(slot: &AtomicUsize, value: Option<T>) {
-    let new_raw = value
-        .map(|iface| {
-            let raw = iface.as_raw() as usize;
-            // SAFETY: the slot takes ownership of this reference. Release happens in a later store.
-            core::mem::forget(iface);
-            raw
-        })
-        .unwrap_or(0);
-    let old = slot.swap(new_raw, Ordering::SeqCst);
-    release_raw::<T>(old);
-}
-
-fn load_interface<T: Interface>(slot: &AtomicUsize) -> Option<T> {
-    let raw = slot.load(Ordering::SeqCst);
-    if raw == 0 {
-        return None;
-    }
-    // SAFETY: `raw` is an AddRef'd interface stored by `store_interface`. Clone it and
-    // forget the temporary owner so the slot keeps its reference.
-    unsafe {
-        let owned = T::from_raw(raw as *mut core::ffi::c_void);
-        let clone = owned.clone();
-        core::mem::forget(owned);
-        Some(clone)
-    }
-}
-
-fn take_interface<T: Interface>(slot: &AtomicUsize) -> Option<T> {
-    let raw = slot.swap(0, Ordering::SeqCst);
-    if raw == 0 {
-        return None;
-    }
-    // SAFETY: this consumes the reference previously stored in the slot.
-    Some(unsafe { T::from_raw(raw as *mut core::ffi::c_void) })
-}
-
-fn release_raw<T: Interface>(raw: usize) {
-    if raw != 0 {
-        // SAFETY: `raw` was produced by `store_interface` and is no longer in the slot.
-        drop(unsafe { T::from_raw(raw as *mut core::ffi::c_void) });
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::decision::KeyDecision;
-    use std::sync::atomic::AtomicU32;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::thread;
     use std::time::{Duration, Instant};
     use windows::Win32::{
@@ -496,6 +1014,123 @@ mod tests {
     use windows::core::PCWSTR;
 
     #[test]
+    fn unavailable_scope_preserves_composition_but_blocked_discards_it() {
+        let shared = Shared::default();
+        shared.visible.replace("ni".into());
+        shared.active.set(true);
+        assert!(!shared.accepts(Scope::Unavailable));
+        assert!(shared.active.get());
+        assert_eq!(*shared.visible.borrow(), "ni");
+        assert!(shared.accepts(Scope::Allowed));
+        assert!(!shared.accepts(Scope::Blocked));
+        assert!(!shared.active.get());
+        assert!(shared.visible.borrow().is_empty());
+    }
+
+    #[test]
+    fn shift_defers_literals_until_the_enter_edit_not_the_preceding_reply() {
+        let shared = Shared::default();
+        shared.active.set(true);
+        shared
+            .pending
+            .set(Some(map_virtual_key(0x41, false, false, false)));
+        assert!(shared.toggle_language());
+        assert!(shared.finishing());
+        assert!(shared.defer_literal("X"));
+        assert_eq!(shared.after_commit(), None);
+        assert_eq!(
+            shared.queue.borrow_mut().pop_front().unwrap().kind,
+            KeyKind::Enter
+        );
+        shared.pending.set(None);
+        shared.editing.set(true);
+        assert!(shared.defer_literal("yz"));
+        assert_eq!(shared.after_commit().as_deref(), Some("Xyz"));
+        assert_eq!(shared.after_commit(), None);
+        assert_eq!(*shared.language.borrow(), Language::English);
+        assert!(!shared.defer_literal("!"));
+    }
+
+    #[test]
+    fn shift_while_an_edit_is_in_flight_is_cancelled_on_focus_loss() {
+        let shared = Shared::default();
+        shared.editing.set(true);
+        assert!(shared.toggle_language());
+        assert!(shared.defer_literal("old"));
+        shared.cancel();
+        assert_eq!(shared.after_commit(), None);
+        assert_eq!(*shared.language.borrow(), Language::Chinese);
+        assert!(shared.toggle_language());
+        assert_eq!(*shared.language.borrow(), Language::English);
+        assert!(shared.toggle_language());
+        assert_eq!(*shared.language.borrow(), Language::Chinese);
+    }
+
+    #[test]
+    fn rejected_printable_resets_remote_preedit_before_the_next_key() {
+        let name = unique_pipe_name("Reset");
+        let ready = AtomicBool::new(false);
+        let seen = Mutex::new(Vec::new());
+        let replies = [
+            br#"{"op":"update","v":1,"id":1,"preedit":"a","candidates":[],"commit":null,"consumed":false}"#.as_slice(),
+            br#"{"op":"update","v":1,"id":2,"preedit":"","candidates":[],"commit":null,"consumed":false}"#,
+            br#"{"op":"update","v":1,"id":3,"preedit":"i","candidates":[],"commit":null,"consumed":true}"#,
+        ].map(|json| crate::protocol::encode_frame(json).unwrap());
+        thread::scope(|scope| {
+            let server = scope.spawn(|| stub_script(&name, &ready, &seen, &replies));
+            wait_ready(&server, &ready);
+            let mut connection = Connection::new(&name);
+            connection.activate_session();
+            assert_eq!(
+                connection.handle_key(map_virtual_key(VK_OEM_7.0.into(), false, false, false)),
+                KeyDecision::ReturnToHost
+            );
+            assert_eq!(
+                connection.handle_key(map_virtual_key(0x49, false, false, false)),
+                KeyDecision::UpdatePreedit("i".into())
+            );
+            connection.end_session();
+            server.join().unwrap();
+        });
+        let requests = String::from_utf8(seen.into_inner().unwrap()).unwrap();
+        assert!(
+            requests.find("\"op\":\"reset\"").unwrap() < requests.find("\"ch\":\"i\"").unwrap()
+        );
+    }
+
+    #[test]
+    fn reentrant_com_borrow_failure_returns_an_hresult() {
+        use windows_core::AsImpl;
+        let _lock = crate::tests::COM_TEST.lock().unwrap();
+        let tip: ITfTextInputProcessor = TextService::production().into();
+        let service: &TextService = unsafe { tip.as_impl() };
+        let sink: ITfKeyEventSink = tip.cast().unwrap();
+        let busy = service.shared.context.borrow_mut();
+        let error = unsafe { sink.OnSetFocus(false) }.unwrap_err();
+        assert_eq!(error.code(), windows::Win32::Foundation::E_UNEXPECTED);
+        drop(busy);
+        unsafe { sink.OnSetFocus(false) }.unwrap();
+    }
+
+    #[test]
+    fn releasing_tip_without_deactivate_releases_the_panel_and_module() {
+        use windows::Win32::Foundation::{S_FALSE, S_OK};
+        use windows_core::AsImpl;
+
+        let _lock = crate::tests::COM_TEST.lock().unwrap();
+        let tip: ITfTextInputProcessor = TextService::production().into();
+        let service: &TextService = unsafe { tip.as_impl() };
+        let probe = Rc::downgrade(&service.shared);
+        let panel = service.shared.create_panel(tip.cast().unwrap()).unwrap();
+        service.shared.panel.replace(Some(Rc::new(panel)));
+        assert_eq!(crate::DllCanUnloadNow(), S_FALSE);
+        drop(tip);
+        assert!(probe.upgrade().is_none());
+        assert_eq!(crate::OBJECTS.load(Ordering::SeqCst), 0);
+        assert_eq!(crate::DllCanUnloadNow(), S_OK);
+    }
+
+    #[test]
     fn activation_holds_one_pipe_until_deactivate() {
         let name = unique_pipe_name("Hold");
         assert_ne!(name, PIPE_NAME);
@@ -505,7 +1140,7 @@ mod tests {
         thread::scope(|scope| {
             let server = scope.spawn(|| stub_hold(&name, &ready, &connected));
             wait_ready(&server, &ready);
-            let service = TextService::new(&name);
+            let mut service = Connection::new(&name);
             service.activate_session();
             assert!(service.session_open());
             let start = Instant::now();
@@ -525,7 +1160,7 @@ mod tests {
 
     #[test]
     fn missing_service_does_not_consume_or_panic() {
-        let service = TextService::new(unique_pipe_name("Down"));
+        let mut service = Connection::new(unique_pipe_name("Down"));
         service.activate_session();
         assert!(!service.session_open());
         let decision = service.handle_key(KeyRequest {
@@ -546,7 +1181,7 @@ mod tests {
         thread::scope(|scope| {
             let server = scope.spawn(|| stub_reply(&name, &ready, &recorded));
             wait_ready(&server, &ready);
-            let service = TextService::new(&name);
+            let mut service = Connection::new(&name);
             service.activate_session();
             let decision = service.handle_key(KeyRequest {
                 kind: KeyKind::Char('a'),
@@ -575,7 +1210,7 @@ mod tests {
     fn absent_service_returns_the_key_and_present_service_interprets_commit_and_preedit() {
         let absent = unique_pipe_name("Absent");
         assert_ne!(absent, PIPE_NAME);
-        let down = TextService::new(&absent);
+        let mut down = Connection::new(&absent);
         down.activate_session();
         assert!(!down.session_open());
         assert_eq!(
@@ -613,7 +1248,7 @@ mod tests {
         thread::scope(|scope| {
             let server = scope.spawn(|| stub_script(&name, &ready, &recorded, &replies));
             wait_ready(&server, &ready);
-            let service = TextService::new(&name);
+            let mut service = Connection::new(&name);
             service.activate_session();
             assert!(service.session_open());
             assert_eq!(
@@ -719,6 +1354,7 @@ mod tests {
             seen.lock().unwrap().extend_from_slice(&buf[..n]);
             blocking_write(&pipe, reply);
         }
+        let _ = blocking_read(&pipe, &mut buf);
     }
 
     fn create_stub(name: &str) -> std::os::windows::io::OwnedHandle {

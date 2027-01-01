@@ -5,12 +5,15 @@
 //! crate into the host application.
 
 mod dispatch;
+mod learning;
 mod pipe;
 mod security;
+mod settings;
 mod stdio;
 
 pub use dispatch::dispatch;
 pub use pipe::{serve_pipe, serve_pipe_once};
+pub use security::user_pipe_name;
 pub use stdio::serve_stream;
 
 use thiserror::Error;

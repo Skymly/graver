@@ -1,14 +1,22 @@
 //! Composition sessions.
 //!
-//! [`Engine`] is the latin-buffer scaffold used by graver-service.
-//! [`pinyin_min`] is a separate exact-match schema. It is not selected by
-//! that service or by the text service. Both use [`Input`] and [`Update`].
-//! [`Engine::handle`] stays on latin-buffer.
+//! [`Engine::pinyin`] is the offline Chinese input session. [`Engine::new`]
+//! preserves the legacy latin-buffer protocol for older clients.
 //!
 //! This crate must stay free of Win32 and UI dependencies so the out-of-process
 //! service can own the scaffold, and the in-process TSF DLL does not have to.
 
+use std::{collections::BTreeMap, sync::Arc};
+
+pub use phrases::PhraseBook;
+
+mod dictionary;
+mod phrases;
+mod pinyin;
 pub mod pinyin_min;
+
+/// Counts for explicitly confirmed entries of the offline dictionary only.
+pub type Frequencies = BTreeMap<String, u32>;
 
 /// Identifier of the scaffold schema used by [`Engine`]. It buffers characters
 /// and commits them. It is not [`pinyin_min`].
@@ -32,6 +40,9 @@ pub enum KeyKind {
     Right,
     Up,
     Down,
+    PageUp,
+    PageDown,
+    Delete,
     /// `1` through `9` select a candidate once a schema provides them.
     Digit(u8),
     Other,
@@ -60,6 +71,11 @@ pub struct Candidate {
 pub struct Update {
     pub preedit: String,
     pub candidates: Vec<Candidate>,
+    pub selected: usize,
+    pub page: usize,
+    pub pages: usize,
+    /// UTF-16 units from the start of the displayed preedit.
+    pub cursor: usize,
     /// Text to insert into the focused application. Present only on the event that commits.
     pub commit: Option<String>,
     /// `false` means the host should keep the key.
@@ -69,6 +85,7 @@ pub struct Update {
 #[derive(Debug, Default)]
 pub struct Engine {
     preedit: String,
+    pinyin: Option<pinyin::Pinyin>,
 }
 
 impl Engine {
@@ -76,11 +93,53 @@ impl Engine {
         Self::default()
     }
 
+    pub fn pinyin() -> Self {
+        Self {
+            pinyin: Some(pinyin::Pinyin::default()),
+            ..Self::default()
+        }
+    }
+
+    pub fn configure_pinyin(&mut self, size: usize, correct_gn: bool, fuzzy_retroflex: bool) {
+        if let Some(pinyin) = &mut self.pinyin {
+            pinyin.configure(size, correct_gn, fuzzy_retroflex);
+        }
+    }
+
+    /// Pin one immutable user dictionary for the duration of a composition.
+    pub fn set_phrases(&mut self, phrases: Arc<PhraseBook>) {
+        if self.preedit.is_empty()
+            && let Some(pinyin) = &mut self.pinyin
+        {
+            pinyin.phrases = phrases;
+        }
+    }
+
     pub fn preedit(&self) -> &str {
         &self.preedit
     }
 
+    pub fn set_learning(&mut self, counts: Option<Arc<Frequencies>>, fixed_first: bool) {
+        if self.preedit.is_empty()
+            && let Some(pinyin) = &mut self.pinyin
+        {
+            pinyin.counts = counts;
+            pinyin.fixed_first = fixed_first;
+        }
+    }
+
+    /// Only the last key can yield an observation. Literal commits, user
+    /// phrases, partial conversions and generated sentences are not words.
+    pub fn take_selected_word(&mut self) -> Option<String> {
+        self.pinyin.as_mut()?.selected_word.take()
+    }
+
     pub fn handle(&mut self, input: Input) -> Update {
+        if let Some(pinyin) = &mut self.pinyin {
+            let update = pinyin.handle(input);
+            self.preedit.clone_from(&update.preedit);
+            return update;
+        }
         match input {
             Input::Reset => {
                 self.preedit.clear();
@@ -91,13 +150,16 @@ impl Engine {
     }
 
     fn handle_key(&mut self, event: KeyEvent) -> Update {
+        const MAX_PREEDIT_UTF16: usize = 512;
         if event.modifiers.ctrl || event.modifiers.alt {
             return self.snapshot(false, None);
         }
 
         match event.kind {
             KeyKind::Char(ch) if !ch.is_control() => {
-                self.preedit.push(ch);
+                if self.preedit.encode_utf16().count() + ch.len_utf16() <= MAX_PREEDIT_UTF16 {
+                    self.preedit.push(ch);
+                }
                 self.snapshot(true, None)
             }
             KeyKind::Backspace if !self.preedit.is_empty() => {
@@ -120,6 +182,10 @@ impl Engine {
         Update {
             preedit: self.preedit.clone(),
             candidates: Vec::new(),
+            selected: 0,
+            page: 0,
+            pages: 0,
+            cursor: self.preedit.encode_utf16().count(),
             commit,
             consumed,
         }
@@ -139,6 +205,23 @@ mod tests {
 
     fn modified(kind: KeyKind, modifiers: Modifiers) -> Input {
         Input::Key(KeyEvent { kind, modifiers })
+    }
+
+    #[test]
+    fn latin_buffer_respects_the_utf16_limit_without_splitting_a_scalar() {
+        let mut engine = Engine::new();
+        for _ in 0..600 {
+            engine.handle(key(KeyKind::Char('a')));
+        }
+        assert_eq!(engine.preedit().len(), 512);
+        engine.handle(key(KeyKind::Backspace));
+        let astral = KeyKind::Char('\u{20000}');
+        assert_eq!(engine.handle(key(astral)).cursor, 511);
+        engine.handle(key(KeyKind::Backspace));
+        assert_eq!(engine.handle(key(astral)).cursor, 512);
+        let text = engine.handle(key(KeyKind::Enter)).commit.unwrap();
+        assert_eq!(text.encode_utf16().count(), 512);
+        assert!(text.ends_with('\u{20000}'));
     }
 
     #[test]

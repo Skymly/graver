@@ -4,9 +4,9 @@
 
 [![CI](https://github.com/Skymly/graver/actions/workflows/check.yml/badge.svg)](https://github.com/Skymly/graver/actions/workflows/check.yml)
 
-Windows IME の骨格実装です。システムエントリーポイントと変換エンジンは Rust、設定画面は F# と Avalonia で実装されています。
+開発中の Windows 用オフライン拼音 IME です。TSF と変換エンジンは Rust、設定画面は F# と Avalonia で実装されています。
 
-現時点では OS への登録は行われず、他アプリケーションでの文字入力もできません。テキストサービスオブジェクト自体は生成可能で、有効化されると名前付きパイプ接続を維持してキー入力を変換サービスへ渡します。登録完了までメモ帳には読み込まれません。
+**日常利用にはまだ適していません。** COM キーイベントから候補表示・確定までの RichEdit テストは通過しましたが、スレッド内だけの登録ではシステムのキーマネージャーが最初のキーを受理しません。システム登録とメモ帳での物理キー入力は未検証です。[検証結果と制限](docs/testing/acceptance.md)を参照してください。
 
 ## 構成
 
@@ -18,7 +18,7 @@ Windows IME の骨格実装です。システムエントリーポイントと�
 | `crates/graver-tsf` | ホストが読み込む TSF DLL（未登録） |
 | `Graver.UI` | 設定ウィンドウ |
 
-テキストサービスの CLSID は `crates/graver-tsf` に固定されています。登録完了前は変更しないでください。パイプ名は `\\.\pipe\Graver` です。
+テキストサービスの CLSID は `crates/graver-tsf` に固定されています。登録完了前は変更しないでください。ユーザー別のパイプ名は `\\.\pipe\Graver.<SID>` です。テスト時は `.Test.<id>` を追加します。
 
 ## ビルド
 
@@ -31,22 +31,26 @@ dotnet build Graver.slnx
 
 ## 動作確認
 
-先にサービスを起動し、その後設定ウィンドウを開いて「Probe Service（探测服务）」をクリックします。
+管理者権限のない端末を 2 つ開き、順に実行します。設定は自動で読み込まれます。キーボードはインストールされません。
 
 ```powershell
 cargo run -p graver-service
 dotnet run --project Graver.UI
 ```
 
-各パイプ接続は独立した変換セッションを持ちます。現行の `latin-buffer` スキームは文字をバッファリングし、Space または Enter で確定します。`Ctrl` や `Alt` を押しながらのキー入力はホストへ返却されます。パイプは現在のユーザーのみに許可され、リモートクライアントは拒否されます。
+変換セッションは接続ごとに独立しています。TSF は `start_pinyin` を選択し、旧クライアントは `latin-buffer` を使用します。`Ctrl` や `Alt` を押しながらのキー入力はホストに返します。パイプは現在のユーザーのみに許可され、リモートクライアントは拒否されます。
 
-## 未実装事項
+候補数（3～9）、縦横表示、そり舌音のあいまい検索、`gn` 補正、学習（初期状態では無効）を設定できます。定型句は `コード=順位,テキスト` 形式です。設定、定型句、両者のバックアップ、任意の使用回数は `%LOCALAPPDATA%\Graver` に平文で保存されます。設定をリセットしても定型句と使用回数は削除されません。
 
-- テキストサービスは未登録です。`regsvr32` は失敗し、IME 一覧に Graver は表示されず、メモ帳での入力もまだできません。
-- エンジンには `pinyin-min` がありますが、テキストサービスは依然として `latin-buffer` を使用しており、設定ウィンドウも新スキームへ接続されていません（中国語入力は未対応）。
-- 五筆配列および辞書ファイルはまだありません。
-- 32 ビット版 DLL はまだありません。システム登録時は 32 ビット版と 64 ビット版の DLL で同一の CLSID を共有する必要があります。
-- 候補ウィンドウ、インストーラー、スキームエディターは未実装です。候補情報はプロトコル上にのみ存在し、この段階では表示されません。
+## 開発用パッケージ
+
+```powershell
+rustup target add i686-pc-windows-msvc
+.\tools\package-dev.ps1
+dotnet fsi tools/settings-test.fsx
+```
+
+x64 Windows 用の未署名 `target\Graver-dev-*.zip` にランタイム、設定画面、サービス、x64/x86 DLL、[辞書の権利表記](crates/graver-engine/data/NOTICE.txt) が含まれます。展開後 `app\Graver.UI.exe` → 本机服务 → 启动并连接 を選択します。ログイン時の起動は任意です。登録・解除はテスト機で管理者として[手順書](tools/package-readme.md)に従って実行します。署名済みインストーラー、上書き更新、QQ 拼音の全機能は未提供です。[機能比較](docs/product/feature-parity.md)を参照してください。
 
 ## 禁止事項
 
