@@ -1,16 +1,17 @@
 <Window xmlns="https://github.com/avaloniaui"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:ui="using:Graver.UI"
         xmlns:vm="using:Graver.UI.ViewModels"
         xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
         xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
-        mc:Ignorable="d" d:DesignWidth="580" d:DesignHeight="622"
+        mc:Ignorable="d" d:DesignWidth="710" d:DesignHeight="622"
         x:Class="Graver.UI.Views.MainWindow"
         x:DataType="vm:MainWindowViewModel"
         Title="Graver 输入法设置"
-        Width="580"
+        Width="710"
         Height="622"
-        MinWidth="480"
-        MinHeight="360"
+        MinWidth="610"
+        MinHeight="396"
         WindowStartupLocation="CenterScreen"
         FontFamily="Microsoft YaHei UI, Segoe UI">
 
@@ -18,40 +19,119 @@
         <vm:MainWindowViewModel/>
     </Design.DataContext>
 
-    <TabControl x:Name="Sections" Padding="0" Margin="12,0">
+    <TabControl x:Name="Sections" TabStripPlacement="Left" Padding="0" Margin="0,12,12,12" IsEnabled="{Binding Migration.Idle}">
     <TabItem Header="输入与候选">
       <Grid RowDefinitions="*,Auto">
         <ScrollViewer>
             <StackPanel Margin="12,14,12,12" Spacing="8" IsEnabled="{Binding Ready}">
+                <Grid ColumnDefinitions="Auto,Auto,Auto,*" ColumnSpacing="12">
+                    <TextBlock Text="输入模式" VerticalAlignment="Center"/>
+                    <ComboBox Grid.Column="1" MinWidth="84" ItemsSource="{Binding InputModes}"
+                              SelectedIndex="{Binding InputModeIndex, Mode=TwoWay}" AutomationProperties.Name="输入模式"/>
+                    <TextBlock Grid.Column="2" Text="双拼方案" VerticalAlignment="Center"/>
+                    <ComboBox Grid.Column="3" ItemsSource="{Binding Schemes}" IsEnabled="{Binding IsShuangpin}"
+                              SelectedIndex="{Binding SchemeIndex, Mode=TwoWay}" AutomationProperties.Name="双拼方案"
+                              HorizontalAlignment="Stretch"/>
+                </Grid>
+                <TextBlock Classes="muted" IsVisible="{Binding IsShuangpin}" Text="{Binding SchemeHint}"/>
+                <Separator Margin="0,6"/>
                 <TextBlock Classes="section" Text="候选窗口"/>
-                <Grid ColumnDefinitions="Auto,Auto,*" ColumnSpacing="16">
+                <Grid ColumnDefinitions="Auto,Auto,Auto,*" ColumnSpacing="16">
                     <TextBlock Text="每页候选词数" VerticalAlignment="Center"/>
                     <ComboBox Grid.Column="1" MinWidth="84" ItemsSource="{Binding Sizes}"
                               SelectedIndex="{Binding SizeIndex, Mode=TwoWay}" AutomationProperties.Name="每页候选词数"/>
                     <CheckBox Grid.Column="2" Content="竖排显示" IsChecked="{Binding Vertical, Mode=TwoWay}"/>
+                    <CheckBox Grid.Column="3" Content="繁体输出" IsChecked="{Binding Traditional, Mode=TwoWay}"/>
                 </Grid>
-                <TextBlock Classes="muted" Text="空格选择高亮项，数字键直接选词。用 PgUp / PgDn 翻页。"/>
+                <TextBlock Classes="muted" IsVisible="{Binding Traditional}" Text="仅将候选和上屏文字转为繁体。固顶和学习词条仍使用简体。"/>
+                <TextBlock Classes="muted" Text="空格选择高亮项，数字键直接选词。"/>
+                <Expander Header="按键与翻页" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
+                    <StackPanel Spacing="6">
+                        <TextBlock Text="翻页键（上一页 / 下一页，可多选）"/>
+                        <UniformGrid Columns="2">
+                            <CheckBox Content="PgUp / PgDn" IsChecked="{Binding PagePgUpPgDn, Mode=TwoWay}"/>
+                            <CheckBox Content="Shift+Tab / Tab" IsChecked="{Binding PageTab, Mode=TwoWay}"/>
+                            <CheckBox Content="减号 / 等号 (- / =)" IsChecked="{Binding PageMinusEqual, Mode=TwoWay}"/>
+                            <CheckBox Content="逗号 / 句点 (, / .)" IsChecked="{Binding PageCommaPeriod, Mode=TwoWay}"/>
+                            <CheckBox Content="方括号 [ / ]" IsChecked="{Binding PageBrackets, Mode=TwoWay}"/>
+                        </UniformGrid>
+                        <CheckBox Content="以词定字：[ 取首字，] 取末字" IsChecked="{Binding BracketSelect, Mode=TwoWay}"/>
+                        <CheckBox Content="分号 (;) 选第二项，单引号 (') 选第三项" IsChecked="{Binding SecondThirdSemicolonQuote, Mode=TwoWay}"/>
+                        <TextBlock Classes="muted" Text="启用二三选后，分号不再移动高亮，单引号不再分隔音节。当前页没有对应项时，选择保持不变。"/>
+                        <TextBlock Classes="muted" IsVisible="{Binding IsShuangpin}" Text="双拼中，分号能拼成音节时优先组字。"/>
+                        <TextBlock Classes="muted" Text="Ctrl 或 Alt 组合键始终交给当前应用。"/>
+                    </StackPanel>
+                </Expander>
                 <Separator Margin="0,6"/>
                 <TextBlock Classes="section" Text="拼音输入"/>
-                <CheckBox Content="模糊音：z / zh、c / ch、s / sh" IsChecked="{Binding FuzzyRetroflex, Mode=TwoWay}"/>
                 <CheckBox Content="拼写纠错：将误输的 gn 识别为 ng" IsChecked="{Binding CorrectGn, Mode=TwoWay}"/>
                 <TextBlock Classes="muted" Text="例如，开启纠错后，输入 gognping 也能找到“公平”。回车保留原始拼写。"/>
+                <Expander Header="模糊音" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
+                    <StackPanel Spacing="6">
+                        <TextBlock Text="声母"/>
+                        <UniformGrid Columns="3">
+                            <CheckBox Content="z / zh" IsChecked="{Binding FuzzyZZh, Mode=TwoWay}"/>
+                            <CheckBox Content="c / ch" IsChecked="{Binding FuzzyCCh, Mode=TwoWay}"/>
+                            <CheckBox Content="s / sh" IsChecked="{Binding FuzzySSh, Mode=TwoWay}"/>
+                            <CheckBox Content="l / n" IsChecked="{Binding FuzzyLN, Mode=TwoWay}"/>
+                            <CheckBox Content="f / h" IsChecked="{Binding FuzzyFH, Mode=TwoWay}"/>
+                            <CheckBox Content="r / l" IsChecked="{Binding FuzzyRL, Mode=TwoWay}"/>
+                        </UniformGrid>
+                        <TextBlock Text="韵母"/>
+                        <UniformGrid Columns="3">
+                            <CheckBox Content="an / ang" IsChecked="{Binding FuzzyAnAng, Mode=TwoWay}"/>
+                            <CheckBox Content="en / eng" IsChecked="{Binding FuzzyEnEng, Mode=TwoWay}"/>
+                            <CheckBox Content="in / ing" IsChecked="{Binding FuzzyInIng, Mode=TwoWay}"/>
+                            <CheckBox Content="ian / iang" IsChecked="{Binding FuzzyIanIang, Mode=TwoWay}"/>
+                            <CheckBox Content="uan / uang" IsChecked="{Binding FuzzyUanUang, Mode=TwoWay}"/>
+                        </UniformGrid>
+                        <TextBlock Classes="muted" Text="精确匹配的候选优先。选中模糊匹配的候选不会记录词频。"/>
+                    </StackPanel>
+                </Expander>
+                <Separator Margin="0,6"/>
+                <TextBlock Classes="section" Text="标点与全半角"/>
+                <StackPanel Orientation="Horizontal" Spacing="24">
+                    <CheckBox Content="中文标点" IsEnabled="{Binding !FullWidth}" IsChecked="{Binding ChinesePunctuation, Mode=TwoWay}"/>
+                    <CheckBox Content="全角输入" IsChecked="{Binding FullWidth, Mode=TwoWay}"/>
+                    <CheckBox Content="标点自动配对" IsEnabled="{Binding CanPair}" IsChecked="{Binding AutoPairPunctuation, Mode=TwoWay}"/>
+                </StackPanel>
+                <TextBlock Classes="muted" Text="中文标点保留数字后的半角句点和冒号。开启配对后，光标停在括号或引号内。全角模式直接输出全角字符，不组字。"/>
                 <Separator Margin="0,6"/>
                 <TextBlock Classes="section" Text="词频与隐私"/>
                 <StackPanel Orientation="Horizontal" Spacing="24">
                     <CheckBox Content="学习选词频率" IsChecked="{Binding Learn, Mode=TwoWay}"/>
                     <CheckBox Content="固定系统首选词" IsEnabled="{Binding Learn}" IsChecked="{Binding FixedFirst, Mode=TwoWay}"/>
                 </StackPanel>
-                <TextBlock Classes="muted" Text="仅在本机记录全拼选中的词和次数。关闭后停止学习和调序，保留已有记录。"/>
-                <Grid ColumnDefinitions="*,Auto" IsVisible="{Binding !ConfirmingClear}">
+                <TextBlock Classes="muted" Text="仅在本机记录全拼、双拼精确选中的词和次数。关闭后停止学习和调序，保留已有记录。"/>
+                <TextBlock Classes="muted" IsVisible="{Binding Learn}" Text="误选后 3 秒内立即按退格，可撤销这一次学习。退格仍交给当前应用处理。"/>
+                <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="8" IsVisible="{Binding !ConfirmingClear}">
                     <TextBlock Text="{Binding Frequency}" VerticalAlignment="Center" TextWrapping="Wrap"/>
-                    <Button Grid.Column="1" Content="清除词频" Command="{Binding ClearCommand}"/>
+                    <Button Grid.Column="1" Content="查看词条" Command="{Binding ListLearningCommand}"/>
+                    <Button Grid.Column="2" Content="清除词频" Command="{Binding ClearCommand}"/>
                 </Grid>
                 <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="8" IsVisible="{Binding ConfirmingClear}">
                     <TextBlock Text="清除全部词频？不可撤销，不影响自定义短语。" TextWrapping="Wrap" VerticalAlignment="Center"/>
                     <Button Grid.Column="1" Content="取消" Command="{Binding CancelClearCommand}"/>
                     <Button Grid.Column="2" Content="确认清除" Command="{Binding ClearCommand}"/>
                 </Grid>
+                <StackPanel Spacing="8" IsVisible="{Binding HasLearned}" IsEnabled="{Binding !ConfirmingClear}">
+                    <ListBox ItemsSource="{Binding Learned}" SelectedIndex="{Binding LearnedIndex, Mode=TwoWay}"
+                             MaxHeight="170" AutomationProperties.Name="本机学习词条和选词次数">
+                        <ListBox.ItemTemplate>
+                            <DataTemplate x:DataType="ui:LearnedEntry">
+                                <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+                                    <TextBlock Text="{Binding Word}" TextWrapping="Wrap"/>
+                                    <TextBlock Grid.Column="1" Text="{Binding Count, StringFormat='{}{0} 次'}"/>
+                                </Grid>
+                            </DataTemplate>
+                        </ListBox.ItemTemplate>
+                    </ListBox>
+                    <Grid ColumnDefinitions="Auto,*,Auto">
+                        <Button Content="收起词条" Command="{Binding HideLearningCommand}"/>
+                        <Button Grid.Column="2" Content="删除所选词频" Command="{Binding DeleteLearningCommand}"
+                                IsEnabled="{Binding CanDeleteLearning}"/>
+                    </Grid>
+                </StackPanel>
             </StackPanel>
         </ScrollViewer>
         <Border Grid.Row="1" Background="{DynamicResource GraverCardBrush}" BorderThickness="0,1,0,0"
@@ -84,6 +164,130 @@
                 <Button Grid.Column="4" Content="保存短语" Classes="accent" IsEnabled="{Binding Phrases.CanSave}" Command="{Binding Phrases.SaveCommand}"/>
             </Grid>
         </Grid>
+    </TabItem>
+    <TabItem Header="双拼方案">
+        <Grid RowDefinitions="Auto,*,Auto,Auto" Margin="12,14,12,12" RowSpacing="10">
+            <StackPanel Spacing="6">
+                <TextBlock Classes="section" Text="自定义双拼"/>
+                <TextBlock Classes="muted" Text="在「输入与候选」选择“双拼”和“自定义”，保存设置后启用。"/>
+                <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="12" IsEnabled="{Binding Shuangpin.Ready}">
+                    <TextBlock Text="预设模板" VerticalAlignment="Center"/>
+                    <ComboBox Grid.Column="1" ItemsSource="{Binding Shuangpin.Templates}" HorizontalAlignment="Stretch"
+                              SelectedIndex="{Binding Shuangpin.TemplateIndex, Mode=TwoWay}" AutomationProperties.Name="预设模板"/>
+                    <Button Grid.Column="2" Content="复制到草稿" Command="{Binding Shuangpin.CopyCommand}"/>
+                </Grid>
+                <TextBlock Classes="muted" Text="每行一条：声母 initial zh v，韵母 final ao c，零声母 zero ai ai。用 a-z，韵母键和零声母第二键也可用分号。以 # 开头的行是注释。最多 16 KiB。"/>
+            </StackPanel>
+            <TextBox Grid.Row="1" Text="{Binding Shuangpin.Source, Mode=TwoWay}" IsEnabled="{Binding Shuangpin.Ready}"
+                     AutomationProperties.Name="自定义双拼键位" AcceptsReturn="True" TextWrapping="NoWrap"
+                     FontFamily="Cascadia Mono, Microsoft YaHei UI" VerticalContentAlignment="Top"
+                     ScrollViewer.HorizontalScrollBarVisibility="Auto" ScrollViewer.VerticalScrollBarVisibility="Auto"/>
+            <TextBlock Grid.Row="2" Text="{Binding Shuangpin.Status}" TextWrapping="Wrap" FontSize="13"/>
+            <Grid Grid.Row="3" ColumnDefinitions="*,Auto,Auto" ColumnSpacing="8">
+                <Button Content="重新读取" IsEnabled="{Binding Shuangpin.Idle}" Command="{Binding Shuangpin.LoadCommand}"/>
+                <Button Grid.Column="1" Content="校验方案" IsEnabled="{Binding Shuangpin.Ready}" Command="{Binding Shuangpin.ValidateCommand}"/>
+                <Button Grid.Column="2" Content="保存方案" Classes="accent" IsEnabled="{Binding Shuangpin.CanSave}" Command="{Binding Shuangpin.SaveCommand}"/>
+            </Grid>
+        </Grid>
+    </TabItem>
+    <TabItem Header="候选固顶">
+        <Grid RowDefinitions="Auto,*,Auto,Auto" Margin="12,14,12,12" RowSpacing="10">
+            <StackPanel Spacing="6">
+                <TextBlock Classes="section" Text="同一编码可固顶多个候选词"/>
+                <TextBlock Classes="muted" Text="只调整已有的精确候选，不添加新词。自定义短语的指定位置优先，其次是同码固顶顺序、固定系统首选词和动态词频。"/>
+                <Grid ColumnDefinitions="2*,3*,Auto" ColumnSpacing="8" IsEnabled="{Binding Pinned.Ready}">
+                    <TextBox Text="{Binding Pinned.Code, Mode=TwoWay}" PlaceholderText="编码，如 shi" AutomationProperties.Name="固顶编码"/>
+                    <TextBox Grid.Column="1" Text="{Binding Pinned.Word, Mode=TwoWay}" PlaceholderText="简体候选词，如 时" AutomationProperties.Name="固顶简体候选词"/>
+                    <Button Grid.Column="2" Content="添加固顶" Command="{Binding Pinned.AddCommand}" IsEnabled="{Binding Pinned.CanAdd}"/>
+                </Grid>
+                <TextBlock Classes="muted" Text="{Binding Pinned.InputHint}"/>
+            </StackPanel>
+            <ListBox Grid.Row="1" ItemsSource="{Binding Pinned.Entries}" IsEnabled="{Binding Pinned.Ready}"
+                     SelectedIndex="{Binding Pinned.SelectedIndex, Mode=TwoWay}" AutomationProperties.Name="固顶编码和候选词">
+                <ListBox.ItemTemplate>
+                    <DataTemplate x:DataType="ui:PinnedEntry">
+                        <Grid ColumnDefinitions="2*,3*" ColumnSpacing="16">
+                            <TextBlock Text="{Binding Code}" TextWrapping="Wrap" FontFamily="Cascadia Mono, Consolas"/>
+                            <TextBlock Grid.Column="1" Text="{Binding Word}" TextWrapping="Wrap"/>
+                        </Grid>
+                    </DataTemplate>
+                </ListBox.ItemTemplate>
+            </ListBox>
+            <TextBlock Grid.Row="2" Text="{Binding Pinned.Status}" TextWrapping="Wrap" FontSize="13"/>
+            <Grid Grid.Row="3" ColumnDefinitions="Auto,Auto,Auto,*,Auto,Auto" ColumnSpacing="8">
+                <Button Content="上移" IsEnabled="{Binding Pinned.CanMoveUp}" Command="{Binding Pinned.MoveUpCommand}"/>
+                <Button Grid.Column="1" Content="下移" IsEnabled="{Binding Pinned.CanMoveDown}" Command="{Binding Pinned.MoveDownCommand}"/>
+                <Button Grid.Column="2" Content="取消固顶" IsEnabled="{Binding Pinned.CanRemove}" Command="{Binding Pinned.RemoveCommand}"/>
+                <Button Grid.Column="4" Content="重新读取" IsEnabled="{Binding Pinned.Idle}" Command="{Binding Pinned.LoadCommand}"/>
+                <Button Grid.Column="5" Content="保存固顶" Classes="accent" IsEnabled="{Binding Pinned.CanSave}" Command="{Binding Pinned.SaveCommand}"/>
+            </Grid>
+        </Grid>
+    </TabItem>
+    <TabItem Header="分类词库">
+        <Grid RowDefinitions="Auto,*,Auto,Auto" RowSpacing="10" Margin="12,14,12,12" IsEnabled="{Binding Dictionaries.Idle}">
+            <StackPanel Spacing="8">
+                <TextBlock Classes="section" Text="离线分类词库"/>
+                <TextBlock Classes="muted" Text="适用于全拼和能完整解码的双拼。导入后立即启用，可单独停用或删除。最多安装 32 个词库，每个不超过 256 KiB。"/>
+                <TextBlock Classes="muted" Text="UTF-8 文本，每行用制表符分隔：小写编码、词条、可选的正整数词频。"/>
+                <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8" IsEnabled="{Binding !Dictionaries.ConfirmingDelete}">
+                    <TextBox Text="{Binding Dictionaries.Name, Mode=TwoWay}" PlaceholderText="词库名（留空使用文件名）" AutomationProperties.Name="导入词库名"/>
+                    <Button Grid.Column="1" x:Name="ImportDictionary" Content="选择文件并导入" Classes="accent" IsEnabled="{Binding Dictionaries.CanInstall}"/>
+                </Grid>
+                <TextBlock Classes="muted" Text="名称只可使用文字、数字、下划线或连字符，最多 48 个 UTF-16 单元。"/>
+            </StackPanel>
+            <ListBox Grid.Row="1" ItemsSource="{Binding Dictionaries.Entries}" IsEnabled="{Binding !Dictionaries.ConfirmingDelete}"
+                     SelectedIndex="{Binding Dictionaries.SelectedIndex, Mode=TwoWay}" AutomationProperties.Name="已安装的分类词库">
+                <ListBox.ItemTemplate>
+                    <DataTemplate x:DataType="ui:DictionaryPack">
+                        <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="24">
+                            <TextBlock Text="{Binding Name}" TextWrapping="Wrap"/>
+                            <TextBlock Grid.Column="1" Text="{Binding Count, StringFormat='{}{0} 条'}"/>
+                            <TextBlock Grid.Column="2" Text="{Binding State}"/>
+                        </Grid>
+                    </DataTemplate>
+                </ListBox.ItemTemplate>
+            </ListBox>
+            <TextBlock Grid.Row="2" Text="{Binding Dictionaries.Status}" TextWrapping="Wrap" FontSize="13"/>
+            <Grid Grid.Row="3" ColumnDefinitions="*,Auto,Auto" ColumnSpacing="8" IsVisible="{Binding !Dictionaries.ConfirmingDelete}">
+                <Button Content="重新读取" Command="{Binding Dictionaries.LoadCommand}"/>
+                <Button Grid.Column="1" Content="{Binding Dictionaries.ToggleLabel}" Command="{Binding Dictionaries.ToggleCommand}" IsEnabled="{Binding Dictionaries.CanManage}"/>
+                <Button Grid.Column="2" Content="删除词库" Command="{Binding Dictionaries.DeleteCommand}" IsEnabled="{Binding Dictionaries.CanManage}"/>
+            </Grid>
+            <Grid Grid.Row="3" ColumnDefinitions="*,Auto,Auto" ColumnSpacing="8" IsVisible="{Binding Dictionaries.ConfirmingDelete}">
+                <TextBlock Text="删除所选本地词库？此操作无法撤销。" TextWrapping="Wrap" VerticalAlignment="Center"/>
+                <Button Grid.Column="1" Content="取消" Command="{Binding Dictionaries.CancelCommand}"/>
+                <Button Grid.Column="2" Content="确认删除" Command="{Binding Dictionaries.DeleteCommand}"/>
+            </Grid>
+        </Grid>
+    </TabItem>
+    <TabItem Header="配置迁移">
+        <ScrollViewer>
+            <StackPanel Margin="12,14,12,12" Spacing="14">
+                <TextBlock Classes="section" Text="在设备间迁移配置"/>
+                <TextBlock Classes="muted" Text="迁移包是明文 UTF-8 JSON 文件，最多 512 KiB。包含输入设置、自定义短语、固顶候选和自定义双拼方案。"/>
+                <TextBlock Classes="muted" Text="不包含学习记录、分类词库或登录启动设置。导入后会关闭词频学习，保留本机已有的学习记录和分类词库。"/>
+                <Border Classes="card" IsVisible="{Binding !Migration.Pending}">
+                    <StackPanel Spacing="10">
+                        <TextBlock Text="仅导出已保存的内容。导入前请先处理其他页面的草稿。" TextWrapping="Wrap"/>
+                        <StackPanel Orientation="Horizontal" Spacing="10">
+                            <Button x:Name="ExportConfig" Content="导出配置包"/>
+                            <Button x:Name="ImportConfig" Content="选择配置包…"/>
+                        </StackPanel>
+                    </StackPanel>
+                </Border>
+                <TextBlock Text="{Binding Migration.Status}" TextWrapping="Wrap"/>
+                <Border Classes="card" IsVisible="{Binding Migration.Pending}">
+                    <StackPanel Spacing="12">
+                        <TextBlock Classes="section" Text="确认覆盖本机配置？"/>
+                        <TextBlock Text="输入设置、短语、固顶候选和自定义双拼将全部替换，不会合并。原文件会先备份，词频学习将关闭。" TextWrapping="Wrap"/>
+                        <StackPanel Orientation="Horizontal" Spacing="10">
+                            <Button Content="取消" Command="{Binding Migration.CancelCommand}"/>
+                            <Button Content="确认覆盖并导入" Classes="accent" Command="{Binding Migration.ConfirmCommand}"/>
+                        </StackPanel>
+                    </StackPanel>
+                </Border>
+            </StackPanel>
+        </ScrollViewer>
     </TabItem>
     <TabItem Header="本机服务" IsVisible="{Binding Packaged}">
         <ScrollViewer>

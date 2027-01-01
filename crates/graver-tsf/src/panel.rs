@@ -1,6 +1,6 @@
 //! A small, apartment-local Win32 popup. No secondary UI loop or focus transfer.
 use crate::{CompositionUpdate, KeyKind, registration::module};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Mutex;
 use windows::{
@@ -24,18 +24,125 @@ const INK: COLORREF = COLORREF(0x352820);
 const ACTIVE: COLORREF = COLORREF(0x855500);
 const PAPER: COLORREF = COLORREF(0xffffff);
 
+#[derive(Default)]
 struct Label {
     rect: RECT,
     text: Vec<u16>,
     key: Option<KeyKind>,
+    actions: [Option<KeyKind>; 2],
     selected: bool,
 }
 
 #[derive(Default)]
 struct Layout {
     labels: Vec<Label>,
+    menu: Vec<Label>,
     size: SIZE,
     font: Owned<HFONT>,
+}
+
+fn hit(labels: &[Label], x: i32, y: i32) -> Option<&Label> {
+    labels.iter().find(|label| {
+        let r = label.rect;
+        (r.left..r.right).contains(&x) && (r.top..r.bottom).contains(&y)
+    })
+}
+
+fn actions(update: &CompositionUpdate, number: u8) -> [Option<KeyKind>; 2] {
+    let pin = [KeyKind::Unpin(number), KeyKind::Pin(number)]
+        .into_iter()
+        .find(|&key| update.permits(key));
+    let forget = KeyKind::Forget(number);
+    [pin, update.permits(forget).then_some(forget)]
+}
+
+impl Layout {
+    fn right_click(&mut self, x: i32, y: i32) {
+        if !self.menu.is_empty() {
+            self.menu.clear();
+            return;
+        }
+        let Some(label) = hit(&self.labels, x, y) else {
+            return;
+        };
+        let commands = label.actions.into_iter().flatten();
+        let count = commands.clone().count() as i32;
+        if count == 0 {
+            return;
+        }
+
+        // Reuse the candidate font and two existing rows, without moving the
+        // popup or entering a nested menu loop. Stack buttons on narrow screens.
+        let row = label.rect.bottom - label.rect.top;
+        let gap = row / 6;
+        let width = self.size.cx;
+        let span = ((width - gap * (count + 1)) / count).min(row * 3);
+        let stack = span < row * 5 / 2;
+        if !stack {
+            self.menu.push(Label {
+                rect: RECT {
+                    left: gap * 2,
+                    top: 0,
+                    right: width - row * 2,
+                    bottom: row,
+                },
+                text: label.text.clone(),
+                ..Default::default()
+            });
+            self.menu.push(Label {
+                rect: RECT {
+                    left: width - row * 2,
+                    top: 0,
+                    right: width,
+                    bottom: row,
+                },
+                text: "返回".encode_utf16().collect(),
+                ..Default::default()
+            });
+        }
+        for (index, key) in commands.enumerate() {
+            let text = match key {
+                KeyKind::Pin(_) => "固顶",
+                KeyKind::Unpin(_) => "取消固顶",
+                KeyKind::Forget(_) => "删除词频",
+                _ => continue,
+            };
+            let (left, top, right) = if stack {
+                (gap, index as i32 * row, width - gap)
+            } else {
+                let left = gap + index as i32 * (span + gap);
+                (left, row, left + span)
+            };
+            self.menu.push(Label {
+                rect: RECT {
+                    left,
+                    top: top + 1,
+                    right,
+                    bottom: top + row - 1,
+                },
+                text: text.encode_utf16().collect(),
+                key: Some(key),
+                selected: true,
+                ..Default::default()
+            });
+        }
+    }
+
+    fn key_at(&self, x: i32, y: i32) -> Option<KeyKind> {
+        let visible = if self.menu.is_empty() {
+            &self.labels
+        } else {
+            &self.menu
+        };
+        hit(visible, x, y).and_then(|label| label.key)
+    }
+
+    fn left_click(&mut self, x: i32, y: i32) -> Option<KeyKind> {
+        // A menu miss cancels; never hit-test the underlying page a second time.
+        let key = self.key_at(x, y);
+        self.menu.clear();
+        key
+    }
 }
 
 struct OnDrop<F: FnMut()>(F);
@@ -46,9 +153,36 @@ impl<F: FnMut()> Drop for OnDrop<F> {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+enum Press {
+    #[default]
+    Idle,
+    On(KeyKind),
+    Cancelled,
+}
+
 struct Surface {
     layout: RefCell<Layout>,
+    press: Cell<Press>,
     callback: Box<dyn Fn(Option<KeyKind>)>,
+}
+
+impl Surface {
+    fn cancel_menu(&self, hwnd: HWND) {
+        let Ok(mut layout) = self.layout.try_borrow_mut() else {
+            self.press.set(Press::Cancelled);
+            return;
+        };
+        if !layout.menu.is_empty() {
+            layout.menu.clear();
+            // A press on the old menu must not select a word on the new page.
+            self.press.set(Press::Cancelled);
+            drop(layout);
+            unsafe {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+        }
+    }
 }
 
 pub(super) struct Panel {
@@ -149,6 +283,7 @@ impl Panel {
     fn create(class: ClassLease, callback: impl Fn(Option<KeyKind>) + 'static) -> Result<Self> {
         let surface = Rc::new(Surface {
             layout: RefCell::new(Layout::default()),
+            press: Cell::new(Press::Idle),
             callback: Box::new(callback),
         });
         unsafe {
@@ -186,6 +321,7 @@ impl Panel {
     }
 
     pub fn hide(&self) {
+        self.surface.cancel_menu(self.hwnd);
         if let Ok(mut layout) = self.surface.layout.try_borrow_mut() {
             *layout = Layout::default();
         }
@@ -195,6 +331,7 @@ impl Panel {
     }
 
     pub fn show(&self, anchor: RECT, update: &CompositionUpdate) {
+        self.surface.cancel_menu(self.hwnd);
         let mut info = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
             ..Default::default()
@@ -291,6 +428,19 @@ fn select_font(dc: HDC, font: HFONT) -> Option<impl Drop> {
     }
 }
 
+fn page_keys(update: &CompositionUpdate) -> (Option<KeyKind>, Option<KeyKind>) {
+    // Older peers always support physical paging but don't know panel_page_*.
+    let (previous, next) = if update.page_pgup_pgdn {
+        (KeyKind::PageUp, KeyKind::PageDown)
+    } else {
+        (KeyKind::PanelPageUp, KeyKind::PanelPageDown)
+    };
+    (
+        (update.page > 0).then_some(previous),
+        (update.page.saturating_add(1) < update.pages).then_some(next),
+    )
+}
+
 fn arrange(hwnd: HWND, update: &CompositionUpdate, dpi: u32, max_width: i32) -> Option<Layout> {
     let px = |n: i32| (n * dpi.clamp(72, 480) as i32 + 48) / 96;
     // Leave room for the preedit between the left inset and paging controls.
@@ -340,6 +490,14 @@ fn arrange(hwnd: HWND, update: &CompositionUpdate, dpi: u32, max_width: i32) -> 
     if !comment.is_empty() && comment != update.preedit {
         code.extend(format!("    {comment}").encode_utf16());
     }
+    if update.v_mode {
+        let hint = if update.number_select {
+            "    数字选词"
+        } else {
+            "    上下键后数字选词"
+        };
+        code.extend(hint.encode_utf16());
+    }
     let mut width = measure(&code)?
         .saturating_add(px(122))
         .max(px(214))
@@ -359,11 +517,17 @@ fn arrange(hwnd: HWND, update: &CompositionUpdate, dpi: u32, max_width: i32) -> 
             right: x.saturating_add(span),
             bottom: top.saturating_add(row),
         };
+        let number = u8::try_from(index + 1).ok()?;
         labels.push(Label {
             rect,
             text,
             selected: index == update.selected,
-            key: Some(KeyKind::Digit(u8::try_from(index + 1).ok()?)),
+            actions: actions(update, number),
+            key: Some(if update.v_mode {
+                KeyKind::Choose(number)
+            } else {
+                KeyKind::Digit(number)
+            }),
         });
         x = rect.right;
         width = width.max(x.saturating_add(px(4))).min(max_width);
@@ -378,7 +542,7 @@ fn arrange(hwnd: HWND, update: &CompositionUpdate, dpi: u32, max_width: i32) -> 
             },
             text,
             key,
-            selected: false,
+            ..Default::default()
         })
     };
     header(px(10), width - px(110), code, None);
@@ -391,24 +555,16 @@ fn arrange(hwnd: HWND, update: &CompositionUpdate, dpi: u32, max_width: i32) -> 
             None,
         );
     }
-    if update.page > 0 {
-        header(
-            width - px(50),
-            width - px(26),
-            vec![0x2039],
-            Some(KeyKind::PageUp),
-        );
+    let (previous, next) = page_keys(update);
+    if previous.is_some() {
+        header(width - px(50), width - px(26), vec![0x2039], previous);
     }
-    if page < update.pages {
-        header(
-            width - px(26),
-            width - px(2),
-            vec![0x203a],
-            Some(KeyKind::PageDown),
-        );
+    if next.is_some() {
+        header(width - px(26), width - px(2), vec![0x203a], next);
     }
     Some(Layout {
         labels,
+        menu: Vec::new(),
         font,
         size: SIZE {
             cx: width,
@@ -433,13 +589,15 @@ fn draw(dc: HDC, area: RECT, surface: &Surface) {
         }
         FillRect(dc, &area, *paper);
         SetBkMode(dc, TRANSPARENT);
-        for label in &mut layout.labels {
+        let Layout { labels, menu, .. } = &mut *layout;
+        for label in if menu.is_empty() { labels } else { menu } {
             if label.selected {
                 FillRect(dc, &label.rect, *accent);
             }
             SetTextColor(dc, if label.selected { PAPER } else { INK });
             let mut rect = label.rect;
-            let align = if label.rect.top == 0 && label.rect.left < width / 3 {
+            let align = if label.rect.top == 0 && label.rect.left < width / 3 && label.key.is_none()
+            {
                 DT_LEFT
             } else {
                 DT_CENTER
@@ -487,24 +645,49 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                     return LRESULT(0);
                 }
                 READY => {
+                    surface.cancel_menu(hwnd);
                     (surface.callback)(None);
                     return LRESULT(0);
                 }
-                WM_LBUTTONUP => {
+                WM_CANCELMODE | WM_KILLFOCUS => surface.cancel_menu(hwnd),
+                WM_SHOWWINDOW if w.0 == 0 => surface.cancel_menu(hwnd),
+                WM_RBUTTONDOWN | WM_CONTEXTMENU => return LRESULT(0),
+                WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONUP => {
                     let x = l.0 as i16 as i32;
                     let y = (l.0 >> 16) as i16 as i32;
-                    let key = surface.layout.try_borrow().ok().and_then(|layout| {
-                        layout
-                            .labels
-                            .iter()
-                            .find(|label| {
-                                let r = label.rect;
-                                (r.left..r.right).contains(&x) && (r.top..r.bottom).contains(&y)
-                            })
-                            .and_then(|label| label.key)
-                    });
-                    if key.is_some() {
-                        (surface.callback)(key);
+                    let Ok(mut layout) = surface.layout.try_borrow_mut() else {
+                        if msg == WM_LBUTTONDOWN {
+                            surface.press.set(Press::Cancelled);
+                        }
+                        return LRESULT(0);
+                    };
+                    if msg == WM_LBUTTONDOWN {
+                        surface
+                            .press
+                            .set(layout.key_at(x, y).map_or(Press::Cancelled, Press::On));
+                        return LRESULT(0);
+                    }
+                    let had_menu = !layout.menu.is_empty();
+                    let key = if msg == WM_RBUTTONUP {
+                        layout.right_click(x, y);
+                        None
+                    } else {
+                        let key = layout.left_click(x, y);
+                        match surface.press.take() {
+                            Press::Idle => key,
+                            Press::On(pressed) => key.filter(|&released| released == pressed),
+                            Press::Cancelled => None,
+                        }
+                    };
+                    let redraw = had_menu || !layout.menu.is_empty();
+                    drop(layout);
+                    if redraw {
+                        unsafe {
+                            let _ = InvalidateRect(Some(hwnd), None, false);
+                        }
+                    }
+                    if let Some(key) = key {
+                        (surface.callback)(Some(key));
                     }
                     return LRESULT(0);
                 }
@@ -520,9 +703,242 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::Cell;
+    use crate::protocol::CandidateActions;
     use std::sync::mpsc::channel;
     use windows::Win32::Foundation::ERROR_CLASS_DOES_NOT_EXIST;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, GetCapture, GetFocus};
+
+    fn candidate_page() -> CompositionUpdate {
+        CompositionUpdate {
+            preedit: "shi".into(),
+            candidates: vec!["是".into(), "时".into()],
+            actions: vec![
+                CandidateActions {
+                    can_pin: true,
+                    ..Default::default()
+                },
+                CandidateActions {
+                    pinned: true,
+                    learned: true,
+                    ..Default::default()
+                },
+            ],
+            page: 1,
+            pages: 2,
+            ..Default::default()
+        }
+    }
+
+    fn mouse(hwnd: HWND, msg: u32, x: i32, y: i32) {
+        let point = LPARAM(((y << 16) | (x & 0xffff)) as isize);
+        assert_eq!(
+            unsafe { SendMessageW(hwnd, msg, None, Some(point)) },
+            LRESULT(0)
+        );
+    }
+
+    #[test]
+    fn only_current_page_permissions_offer_commands() {
+        let mut update = candidate_page();
+        assert_eq!(actions(&update, 0), [None; 2]);
+        assert_eq!(actions(&update, 1), [Some(KeyKind::Pin(1)), None]);
+        assert_eq!(
+            actions(&update, 2),
+            [Some(KeyKind::Unpin(2)), Some(KeyKind::Forget(2))]
+        );
+        assert_eq!(actions(&update, 3), [None; 2]);
+        update.actions[1].pinned = false;
+        assert_eq!(actions(&update, 2), [None, Some(KeyKind::Forget(2))]);
+        update.actions[1].learned = false;
+        assert_eq!(actions(&update, 2), [None; 2]);
+        update.v_mode = true;
+        assert_eq!(actions(&update, 1), [None; 2]);
+        update.v_mode = false;
+        update.candidates.truncate(1);
+        assert_eq!(actions(&update, 1), [None; 2]);
+        update.actions.clear();
+        assert_eq!(actions(&update, 1), [None; 2]);
+    }
+
+    #[test]
+    fn menu_only_hits_candidates_and_never_clicks_through_to_the_page() {
+        let page = candidate_page();
+        let arrow = page_keys(&page).0;
+        let mut layout = Layout {
+            size: SIZE { cx: 214, cy: 64 },
+            labels: vec![
+                Label {
+                    rect: RECT {
+                        left: 4,
+                        top: 30,
+                        right: 212,
+                        bottom: 60,
+                    },
+                    key: Some(KeyKind::Digit(2)),
+                    actions: actions(&page, 2),
+                    ..Default::default()
+                },
+                Label {
+                    rect: RECT {
+                        left: 164,
+                        top: 0,
+                        right: 188,
+                        bottom: 30,
+                    },
+                    key: arrow,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        for (x, y) in [(5, 0), (170, 15), (-1, 31), (3, 30), (212, 59), (4, 60)] {
+            layout.right_click(x, y);
+            assert!(layout.menu.is_empty());
+        }
+        assert_eq!(layout.left_click(170, 15), Some(KeyKind::PageUp));
+        layout.right_click(4, 30);
+        assert_eq!(layout.left_click(170, 15), None);
+        layout.right_click(211, 59);
+        assert_eq!(layout.left_click(210, 45), None);
+        assert_eq!(layout.left_click(210, 45), Some(KeyKind::Digit(2)));
+        layout.right_click(20, 45);
+        layout.right_click(20, 45);
+        assert_eq!(layout.left_click(170, 15), arrow);
+        // Even at minimum width the two commands must fit in the original area.
+        layout.size.cx = 121;
+        layout.right_click(20, 45);
+        assert_eq!(layout.left_click(60, 15), Some(KeyKind::Unpin(2)));
+        layout.right_click(20, 45);
+        assert_eq!(layout.left_click(60, 45), Some(KeyKind::Forget(2)));
+    }
+
+    #[test]
+    fn right_click_never_selects_and_only_a_menu_click_emits_an_action() {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let seen = events.clone();
+        let panel = Panel::new(move |key| seen.borrow_mut().push(key)).unwrap();
+        let hwnd = panel.hwnd;
+        let mut page = candidate_page();
+        page.vertical = true;
+        let layout = arrange(hwnd, &page, 96, 640).unwrap();
+        let row = layout.labels[1].rect;
+        panel.surface.layout.replace(layout);
+        let input = || unsafe { (GetFocus(), GetActiveWindow(), GetCapture()) };
+        let before = input();
+        assert!(!unsafe { IsWindowVisible(hwnd) }.as_bool());
+        assert_eq!(
+            unsafe { SendMessageW(hwnd, WM_MOUSEACTIVATE, None, None) },
+            LRESULT(MA_NOACTIVATE as isize)
+        );
+        assert_ne!(
+            unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32 & WS_EX_NOACTIVATE.0,
+            0
+        );
+        mouse(hwnd, WM_RBUTTONDOWN, row.left + 2, row.top + 2);
+        mouse(hwnd, WM_RBUTTONUP, row.left + 2, row.top + 2);
+        mouse(hwnd, WM_CONTEXTMENU, row.left + 2, row.top + 2);
+        assert!(events.borrow().is_empty());
+        assert_eq!(input(), before);
+        mouse(hwnd, WM_LBUTTONUP, 20, 45);
+        mouse(hwnd, WM_RBUTTONUP, 10, 45);
+        mouse(hwnd, WM_LBUTTONDOWN, 20, 45);
+        mouse(hwnd, WM_LBUTTONUP, 20, 45);
+        // Dragging off the pin button is not a click on the destructive action.
+        mouse(hwnd, WM_RBUTTONUP, row.left + 2, row.top + 2);
+        mouse(hwnd, WM_LBUTTONDOWN, 20, 45);
+        mouse(hwnd, WM_LBUTTONUP, 125, 45);
+        assert_eq!(events.borrow().len(), 2);
+        mouse(hwnd, WM_RBUTTONUP, row.left + 2, row.top + 2);
+        mouse(hwnd, WM_LBUTTONDOWN, 125, 45);
+        mouse(hwnd, WM_LBUTTONUP, 125, 45);
+        assert_eq!(
+            *events.borrow(),
+            [
+                Some(KeyKind::Unpin(2)),
+                Some(KeyKind::Pin(1)),
+                Some(KeyKind::Forget(2))
+            ]
+        );
+        assert_eq!(input(), before);
+        assert!(!unsafe { IsWindowVisible(hwnd) }.as_bool());
+    }
+
+    #[test]
+    fn pending_menu_click_cannot_select_a_candidate_after_ready_or_hide() {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let seen = events.clone();
+        let panel = Panel::new(move |key| seen.borrow_mut().push(key)).unwrap();
+        let hwnd = panel.hwnd;
+        let mut page = candidate_page();
+        panel
+            .surface
+            .layout
+            .replace(arrange(hwnd, &page, 96, 640).unwrap());
+        mouse(hwnd, WM_RBUTTONUP, 15, 45);
+        mouse(hwnd, WM_LBUTTONDOWN, 15, 45);
+        unsafe { SendMessageW(hwnd, READY, None, None) };
+        page.page = 0;
+        page.candidates[0] = "事".into();
+        panel
+            .surface
+            .layout
+            .replace(arrange(hwnd, &page, 96, 640).unwrap());
+        mouse(hwnd, WM_LBUTTONUP, 15, 45);
+        assert_eq!(*events.borrow(), [None]);
+        mouse(hwnd, WM_LBUTTONDOWN, 15, 45);
+        mouse(hwnd, WM_LBUTTONUP, 15, 45);
+        mouse(hwnd, WM_RBUTTONUP, 15, 45);
+        mouse(hwnd, WM_LBUTTONDOWN, 15, 45);
+        panel.hide();
+        mouse(hwnd, WM_LBUTTONUP, 15, 45);
+        mouse(hwnd, WM_RBUTTONUP, 15, 45);
+        mouse(hwnd, WM_LBUTTONUP, 15, 45);
+        assert_eq!(*events.borrow(), [None, Some(KeyKind::Digit(1))]);
+        assert!(!unsafe { IsWindowVisible(hwnd) }.as_bool());
+    }
+
+    #[test]
+    fn v_digit_rows_are_clickable_before_keyboard_selection_is_armed() {
+        let panel = Panel::new(|_| {}).unwrap();
+        let mut update = CompositionUpdate {
+            preedit: "v2".into(),
+            v_mode: true,
+            candidates: vec!["①".into(), "②".into()],
+            ..Default::default()
+        };
+        for expected in [KeyKind::Choose(2), KeyKind::Digit(2)] {
+            let mut layout = arrange(panel.hwnd, &update, 96, 640).unwrap();
+            let rect = layout.labels[1].rect;
+            layout.right_click(rect.left, rect.top);
+            assert_eq!(layout.left_click(rect.left, rect.top), Some(expected));
+            assert!(!unsafe { IsWindowVisible(panel.hwnd) }.as_bool());
+            update.v_mode = false;
+        }
+    }
+
+    #[test]
+    fn panel_arrows_work_without_physical_page_keys_and_stop_at_edges() {
+        let mut update = CompositionUpdate {
+            page: 1,
+            pages: 3,
+            ..Default::default()
+        };
+        assert_eq!(
+            page_keys(&update),
+            (Some(KeyKind::PageUp), Some(KeyKind::PageDown))
+        );
+        update.page_pgup_pgdn = false;
+        let up = Some(KeyKind::PanelPageUp);
+        let down = Some(KeyKind::PanelPageDown);
+        assert_eq!(page_keys(&update), (up, down));
+        update.page = 0;
+        assert_eq!(page_keys(&update), (None, down));
+        update.page = 2;
+        assert_eq!(page_keys(&update), (up, None));
+        update.page = 0;
+        update.pages = 1;
+        assert_eq!(page_keys(&update), (None, None));
+    }
 
     #[test]
     fn class_survives_a_pending_creation_and_unregisters_on_the_last_thread() {
@@ -579,38 +995,41 @@ mod tests {
 
     #[test]
     fn click_can_reenter_hide_and_destroy_the_panel() {
-        let owner = Rc::new(Cell::new(None::<Panel>));
-        let weak = Rc::downgrade(&owner);
-        let panel = Panel::new(move |key| {
-            if key == Some(KeyKind::Digit(1)) {
-                let panel = weak.upgrade().unwrap().take().unwrap();
-                panel.hide();
+        for target in [KeyKind::Digit(1), KeyKind::Pin(1)] {
+            let owner = Rc::new(Cell::new(None::<Panel>));
+            let weak = Rc::downgrade(&owner);
+            let panel = Panel::new(move |key| {
+                if key == Some(target) {
+                    let panel = weak.upgrade().unwrap().take().unwrap();
+                    panel.hide();
+                }
+            })
+            .unwrap();
+            let hwnd = panel.hwnd;
+            let surface = panel.surface.clone();
+            *surface.layout.try_borrow_mut().unwrap() =
+                arrange(hwnd, &candidate_page(), 96, 500).unwrap();
+            owner.set(Some(panel));
+            if target == KeyKind::Pin(1) {
+                mouse(hwnd, WM_RBUTTONUP, 10, 35);
             }
-        })
-        .unwrap();
-        let hwnd = panel.hwnd;
-        let surface = panel.surface.clone();
-        let update = CompositionUpdate {
-            candidates: vec!["one".into()],
-            ..Default::default()
-        };
-        *surface.layout.try_borrow_mut().unwrap() = arrange(hwnd, &update, 96, 500).unwrap();
-        owner.set(Some(panel));
-        let click =
-            || unsafe { SendMessageW(hwnd, WM_LBUTTONUP, None, Some(LPARAM((35 << 16) | 10))) };
-        let busy = surface.layout.try_borrow_mut().unwrap();
-        click();
-        assert!(unsafe { IsWindow(Some(hwnd)) }.as_bool());
-        drop(busy);
-        click();
-        assert!(!unsafe { IsWindow(Some(hwnd)) }.as_bool());
-        assert!(surface.layout.try_borrow().unwrap().labels.is_empty());
+            let click = || mouse(hwnd, WM_LBUTTONUP, 10, 35);
+            let busy = surface.layout.try_borrow_mut().unwrap();
+            click();
+            assert!(unsafe { IsWindow(Some(hwnd)) }.as_bool());
+            drop(busy);
+            click();
+            assert!(!unsafe { IsWindow(Some(hwnd)) }.as_bool());
+            assert!(surface.layout.try_borrow().unwrap().labels.is_empty());
+        }
     }
 
     #[test]
     fn print_client_draws_without_changing_the_callers_dc() {
         let panel = Panel::new(|_| {}).unwrap();
-        let layout = arrange(panel.hwnd, &CompositionUpdate::default(), 96, 500).unwrap();
+        let mut page = candidate_page();
+        page.selected = 1;
+        let layout = arrange(panel.hwnd, &page, 96, 500).unwrap();
         *panel.surface.layout.try_borrow_mut().unwrap() = layout;
         unsafe {
             SetWindowPos(
@@ -623,7 +1042,7 @@ mod tests {
                 SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE,
             )
             .unwrap();
-            let bitmap = Owned::new(CreateBitmap(8, 8, 1, 1, None));
+            let bitmap = Owned::new(CreateBitmap(300, 100, 1, 32, None));
             assert!(!bitmap.is_invalid());
             let dc = CreateCompatibleDC(None);
             assert!(!dc.is_invalid());
@@ -638,6 +1057,13 @@ mod tests {
             assert_eq!(GetPixel(dc, 0, 0), COLORREF(0));
             SendMessageW(panel.hwnd, WM_PRINTCLIENT, Some(WPARAM(dc.0 as _)), None);
             assert_eq!(GetPixel(dc, 0, 0), PAPER);
+            assert_eq!(GetPixel(dc, 6, 32), PAPER);
+            for expected in [ACTIVE, PAPER] {
+                mouse(panel.hwnd, WM_RBUTTONUP, 10, 45);
+                SendMessageW(panel.hwnd, WM_PRINTCLIENT, Some(WPARAM(dc.0 as _)), None);
+                assert_eq!(GetPixel(dc, 6, 32), expected);
+            }
+            assert!(!IsWindowVisible(panel.hwnd).as_bool());
             assert_eq!(GetCurrentObject(dc, OBJ_FONT), font);
             assert_eq!(GetBkMode(dc), mode);
             assert_eq!(GetTextColor(dc), color);

@@ -14,7 +14,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use graver_engine::Engine;
-use graver_ipc::{FrameDecoder, ProtocolError, decode_request, encode_response};
+use graver_ipc::{FrameDecoder, ProtocolError, encode_response};
 use windows::{
     Win32::{
         Foundation::{
@@ -38,7 +38,7 @@ use windows::{
 };
 
 use crate::{
-    ServiceError, dispatch::dispatch_with, security::CurrentUserPipeSecurity, settings::Store,
+    ServiceError, dispatch::dispatch_frame, security::CurrentUserPipeSecurity, settings::Store,
 };
 
 const MAX_SESSIONS: usize = 64;
@@ -56,7 +56,17 @@ const TIMEOUTS: Timeouts = Timeouts {
 };
 
 pub fn serve_pipe(name: &str) -> Result<(), ServiceError> {
+    listen(name, None)
+}
+
+pub fn serve_test_pipe(id: u32, step_ms: Option<u16>) -> Result<(), ServiceError> {
+    let name = format!("{}.Test.{id}", crate::user_pipe_name()?);
+    listen(&name, step_ms.map(|ms| Duration::from_millis(ms.into())))
+}
+
+fn listen(name: &str, step: Option<Duration>) -> Result<(), ServiceError> {
     let mut listener = Listener::new(name, MAX_SESSIONS)?;
+    listener.test_step = step;
     let settings = Arc::new(Store::local());
     eprintln!("Graver service listening on {name}");
     loop {
@@ -71,6 +81,7 @@ struct Listener<'a> {
     idle: Receiver<Pipe>,
     recycle: SyncSender<Pipe>,
     remaining: usize,
+    test_step: Option<Duration>,
 }
 
 impl<'a> Listener<'a> {
@@ -83,6 +94,7 @@ impl<'a> Listener<'a> {
             idle,
             recycle,
             remaining: limit - 1,
+            test_step: None,
         })
     }
 
@@ -126,8 +138,20 @@ impl<'a> Listener<'a> {
             recycle: self.recycle.clone(),
         };
         let settings = Arc::clone(settings);
+        let step = self.test_step;
         if let Err(err) = thread::Builder::new().spawn(move || {
-            let result = session(lease.pipe.as_mut().unwrap(), &settings, timeouts);
+            let pipe = lease.pipe.as_mut().unwrap();
+            // Isolated test instances may advance the learning clock once per
+            // frame. Pipe deadlines always use real monotonic time.
+            let result = if let Some(step) = step {
+                let mut now = Instant::now();
+                session_with_clock(pipe, &settings, timeouts, || {
+                    now += step;
+                    now
+                })
+            } else {
+                session(pipe, &settings, timeouts)
+            };
             if let Err(err) = result
                 && !matches!(err, ServiceError::Disconnected)
                 && !matches!(err, ServiceError::Io(ref e) if e.kind() == io::ErrorKind::TimedOut)
@@ -165,6 +189,15 @@ pub fn serve_pipe_once(name: &str, ready: &AtomicBool) -> Result<(), ServiceErro
 }
 
 fn session(pipe: &mut Pipe, settings: &Store, timeouts: Timeouts) -> Result<(), ServiceError> {
+    session_with_clock(pipe, settings, timeouts, Instant::now)
+}
+
+fn session_with_clock(
+    pipe: &mut Pipe,
+    settings: &Store,
+    timeouts: Timeouts,
+    mut clock: impl FnMut() -> Instant,
+) -> Result<(), ServiceError> {
     let mut engine = Engine::new();
     let mut decoder = FrameDecoder::new();
     let mut buf = [0u8; 4096];
@@ -183,8 +216,7 @@ fn session(pipe: &mut Pipe, settings: &Store, timeouts: Timeouts) -> Result<(), 
             deadline = Instant::now() + timeouts.io;
         }
         for payload in frames {
-            let request = decode_request(&payload)?;
-            let response = dispatch_with(&mut engine, request, settings);
+            let response = dispatch_frame(&mut engine, &payload, settings, clock())?;
             match pipe.write_all(&encode_response(&response)?, timeouts.io) {
                 Ok(()) => {}
                 Err(ServiceError::Disconnected) => return Ok(()),
@@ -395,7 +427,684 @@ mod tests {
     fn unique_pipe_name(label: &str) -> String {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        format!(r"\\.\pipe\Graver.{label}.{}.{n}", std::process::id())
+        format!(
+            "{}.Test.{}.{label}.{n}",
+            crate::user_pipe_name().unwrap(),
+            std::process::id()
+        )
+    }
+
+    fn with_pinyin(settings: graver_ipc::Settings, test: impl FnOnce(&mut graver_tsf::Session)) {
+        let name = unique_pipe_name("Pinyin");
+        let mut pipe = create_pipe(&name).unwrap();
+        let client = graver_tsf::Session::connect(&name).unwrap();
+        connect(&mut pipe).unwrap();
+        thread::scope(|scope| {
+            let server = scope.spawn(|| session(&mut pipe, &Store::configured(settings), TIMEOUTS));
+            let mut client = client;
+            let start = client.start_pinyin().unwrap();
+            assert_eq!(start.chinese_punctuation, settings.chinese_punctuation);
+            assert_eq!(start.full_width, settings.full_width);
+            assert_eq!(
+                start.shuangpin,
+                settings.input_mode == graver_ipc::InputMode::Shuangpin
+            );
+            assert_eq!(start.auto_pair_punctuation, settings.auto_pair_punctuation);
+            assert_eq!(start.page_pgup_pgdn, settings.page_pgup_pgdn);
+            assert_eq!(start.page_tab, settings.page_tab);
+            assert_eq!(start.page_minus_equal, settings.page_minus_equal);
+            assert_eq!(start.page_comma_period, settings.page_comma_period);
+            assert_eq!(start.page_brackets, settings.page_brackets);
+            assert_eq!(start.bracket_select, settings.bracket_select);
+            assert_eq!(
+                start.second_third_semicolon_quote,
+                settings.second_third_semicolon_quote
+            );
+            test(&mut client);
+            drop(client);
+            server.join().unwrap().unwrap();
+        });
+    }
+
+    fn press(
+        client: &mut graver_tsf::Session,
+        kind: graver_tsf::KeyKind,
+    ) -> graver_tsf::CompositionUpdate {
+        client
+            .key(graver_tsf::KeyRequest {
+                kind,
+                shift: false,
+                ctrl: false,
+                alt: false,
+            })
+            .unwrap()
+    }
+
+    fn roundtrip(client: &mut Pipe, request: Request) -> Response {
+        client
+            .write_all(&encode_request(&request).unwrap(), TIMEOUTS.io)
+            .unwrap();
+        let response = read_response(client).unwrap();
+        let reply = serde_json::to_value(&response).unwrap();
+        assert_eq!(reply["id"], request.id());
+        assert_eq!(reply["v"], request.version());
+        response
+    }
+
+    #[test]
+    fn migration_and_dictionary_updates_have_one_visible_boundary_per_composition() {
+        use graver_ipc::{KeyKindMessage as K, KeyMessage, Settings};
+        let dir = crate::settings::tests::TestDir::new();
+        let store = Store::load(dir.0.join("settings-v1.json"));
+        let settings = Settings {
+            learn: true,
+            page_size: 7,
+            ..Default::default()
+        };
+        store.save(settings).unwrap();
+        let name = unique_pipe_name("offline");
+        let mut pipe = create_pipe(&name).unwrap();
+        let client = wait_client(&name);
+        connect(&mut pipe).unwrap();
+        thread::scope(|scope| {
+            let server = scope.spawn(|| session(&mut pipe, &store, TIMEOUTS));
+            let mut client = client;
+            let mut exchange = |r| roundtrip(&mut client, r);
+            let Response::ConfigPackage { source, .. } =
+                exchange(Request::ExportConfig { v: 1, id: 1 })
+            else {
+                panic!("config export failed")
+            };
+            let original: serde_json::Value = serde_json::from_str(&source).unwrap();
+            assert_eq!(original["settings"]["learn"], true);
+            assert!(original.get("frequency").is_none());
+            let import = |source| Request::ImportConfig {
+                v: 1,
+                id: 2,
+                source,
+            };
+            let mut broken = original.clone();
+            broken["settings"]["page_brackets"] = true.into();
+            assert!(matches!(
+                exchange(import(broken.to_string())),
+                Response::Error { .. }
+            ));
+            assert_eq!(store.snapshot().0, settings);
+            let install = |name: &str, source: &str| Request::InstallDictionary {
+                v: 1,
+                id: 3,
+                name: name.into(),
+                source: source.into(),
+            };
+            assert!(matches!(
+                exchange(install("../other", "nihao\t越界")),
+                Response::Error { .. }
+            ));
+            assert!(
+                matches!(exchange(install("临时","nihao\t在途\nabc\t另一个词\t12")),Response::Dictionaries{entries,..} if entries[0].count==2 && entries[0].enabled)
+            );
+            let Response::ConfigPackage { source, .. } = exchange(import(source)) else {
+                panic!("config import failed")
+            };
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&source).unwrap()["settings"]["learn"],
+                false
+            );
+            assert!(!store.snapshot().0.learn);
+            assert!(
+                matches!(exchange(Request::ListDictionaries{v:1,id:4}),Response::Dictionaries{entries,..} if entries.len()==1)
+            );
+            let key = |kind| Request::Key {
+                v: 1,
+                id: 5,
+                key: KeyMessage {
+                    kind,
+                    shift: false,
+                    ctrl: false,
+                    alt: false,
+                },
+            };
+            exchange(Request::StartPinyin { v: 1, id: 6 });
+            for expected in ["在途", "你好"] {
+                exchange(key(K::Char { ch: 'n' }));
+                if expected == "在途" {
+                    let disabled = Request::EnableDictionary {
+                        v: 1,
+                        id: 7,
+                        name: "临时".into(),
+                        enabled: false,
+                    };
+                    assert!(
+                        matches!(exchange(disabled),Response::Dictionaries{entries,..} if !entries[0].enabled)
+                    );
+                }
+                for ch in "ihao".chars() {
+                    exchange(key(K::Char { ch }));
+                }
+                assert!(
+                    matches!(exchange(key(K::Space)),Response::Update{commit:Some(text),..} if text==expected)
+                );
+            }
+            assert!(
+                matches!(exchange(Request::DeleteDictionary{v:1,id:8,name:"临时".into()}),Response::Dictionaries{entries,..} if entries.is_empty())
+            );
+            drop(client);
+            server.join().unwrap().unwrap();
+        });
+    }
+
+    #[test]
+    fn ordered_pins_reorder_recover_and_unpin_without_changing_the_dictionary() {
+        use graver_ipc::{PinnedEntry, Settings};
+        let dir = crate::settings::tests::TestDir::new();
+        let path = dir.0.join("settings-v1.json");
+        let entries = |a: &str, b: &str| {
+            [a, b]
+                .into_iter()
+                .map(|word| PinnedEntry {
+                    code: "shi".into(),
+                    word: word.into(),
+                })
+                .collect::<Vec<_>>()
+        };
+        for attempt in 0..3 {
+            let store = Store::load(path.clone());
+            let name = unique_pipe_name("pinning");
+            let mut pipe = create_pipe(&name).unwrap();
+            let client = wait_client(&name);
+            connect(&mut pipe).unwrap();
+            thread::scope(|scope| {
+                let server = scope.spawn(|| session(&mut pipe, &store, TIMEOUTS));
+                let mut client = client;
+                let mut exchange = |r| roundtrip(&mut client, r);
+                let save = |revision, entries| Request::SavePinned {
+                    v: 1,
+                    id: 2,
+                    revision,
+                    entries,
+                };
+                let get = Request::GetPinned { v: 1, id: 1 };
+                let mut expected = ["是", "時"];
+                if attempt == 0 {
+                    assert!(matches!(
+                        exchange(get),
+                        Response::Pinned { revision: 0, .. }
+                    ));
+                    let settings = Settings {
+                        traditional: true,
+                        fixed_first: true,
+                        ..Default::default()
+                    };
+                    assert!(matches!(
+                        exchange(Request::SaveSettings {
+                            v: 1,
+                            id: 1,
+                            settings
+                        }),
+                        Response::Settings { .. }
+                    ));
+                    assert!(matches!(
+                        exchange(save(0, entries("事", "时"))),
+                        Response::Pinned { revision: 1, .. }
+                    ));
+                    assert!(
+                        matches!(exchange(save(0,vec![])),Response::Error{message,..} if message=="pinned:conflict")
+                    );
+                    assert!(matches!(
+                        exchange(save(1, entries("时", "事"))),
+                        Response::Pinned { revision: 2, .. }
+                    ));
+                    expected = ["時", "事"];
+                } else if attempt == 1 {
+                    assert!(
+                        matches!(exchange(get),Response::Pinned{revision:2,entries:rows,..} if rows==entries("时","事"))
+                    );
+                    assert!(matches!(
+                        exchange(save(2, vec![])),
+                        Response::Pinned { revision: 3, .. }
+                    ));
+                } else {
+                    assert!(
+                        matches!(exchange(get),Response::Pinned{revision:3,entries:rows,..} if rows.is_empty())
+                    );
+                }
+                exchange(Request::StartPinyin { v: 1, id: 3 });
+                for ch in "shi".chars() {
+                    let key = graver_ipc::KeyMessage {
+                        kind: graver_ipc::KeyKindMessage::Char { ch },
+                        ctrl: false,
+                        alt: false,
+                        shift: false,
+                    };
+                    if let Response::Update { candidates, .. } =
+                        exchange(Request::Key { v: 1, id: 4, key })
+                    {
+                        if ch == 'i' {
+                            assert_eq!(
+                                candidates[..2]
+                                    .iter()
+                                    .map(|c| c.text.as_str())
+                                    .collect::<Vec<_>>(),
+                                expected
+                            );
+                        }
+                    } else {
+                        panic!("missing input update");
+                    }
+                }
+                drop(client);
+                server.join().unwrap().unwrap();
+            });
+        }
+    }
+
+    #[test]
+    fn menu_actions_refresh_a_live_page_without_committing_preedit_or_learning() {
+        use graver_tsf::{KeyKind::*, KeyRequest};
+        let dir = crate::settings::tests::TestDir::new();
+        let path = dir.0.join("settings-v1.json");
+        let store = Store::load(path.clone());
+        store
+            .save(graver_ipc::Settings {
+                learn: true,
+                traditional: true,
+                fixed_first: true,
+                page_size: 3,
+                ..Default::default()
+            })
+            .unwrap();
+        let name = unique_pipe_name("Menu");
+        let mut pipe = create_pipe(&name).unwrap();
+        let client = graver_tsf::Session::connect(&name).unwrap();
+        connect(&mut pipe).unwrap();
+        thread::scope(|scope| {
+            let server = scope.spawn(|| session(&mut pipe, &store, TIMEOUTS));
+            let mut client = client;
+            client.start_pinyin().unwrap();
+            for ch in "shi".chars() {
+                press(&mut client, Char(ch));
+            }
+            assert_eq!(press(&mut client, Digit(2)).commit.as_deref(), Some("時"));
+            for ch in "shi".chars() {
+                press(&mut client, Char(ch));
+            }
+            for (kind, ctrl, alt) in [
+                (Pin(0), false, false),
+                (Forget(4), false, false),
+                (Pin(2), true, false),
+                (Forget(2), false, true),
+                (Unpin(2), false, false),
+            ] {
+                assert!(matches!(
+                    client.key(KeyRequest {
+                        kind,
+                        ctrl,
+                        alt,
+                        shift: false
+                    }),
+                    Err(graver_tsf::ClientError::Rejected(_))
+                ));
+            }
+            assert!(store.pinned().entries.is_empty());
+            assert_eq!(store.learning.snapshot().get("时"), Some(&1));
+            for (kind, first, pinned, learned) in [
+                (Pin(2), "時", true, true),
+                (Forget(1), "時", true, false),
+                (Unpin(1), "是", false, false),
+            ] {
+                let reply = press(&mut client, kind);
+                assert!(reply.consumed && reply.commit.is_none());
+                assert_eq!(reply.preedit, "shi");
+                assert_eq!(reply.cursor, 3);
+                assert_eq!(reply.candidates[0], first);
+                assert_eq!(
+                    (reply.actions[0].pinned, reply.actions[0].learned),
+                    (pinned, learned)
+                );
+            }
+            let page = press(&mut client, PageDown);
+            assert!(page.actions[1].can_pin);
+            let reply = press(&mut client, Pin(2));
+            assert_eq!(reply.page, 1);
+            assert!(reply.commit.is_none());
+            assert_eq!(press(&mut client, PageUp).candidates[0], page.candidates[1]);
+            assert!(press(&mut client, Escape).preedit.is_empty());
+            for ch in "v1".chars() {
+                press(&mut client, Char(ch));
+            }
+            assert!(
+                client
+                    .key(KeyRequest {
+                        kind: Pin(1),
+                        ctrl: false,
+                        alt: false,
+                        shift: false
+                    })
+                    .is_err()
+            );
+            drop(client);
+            server.join().unwrap().unwrap();
+        });
+        assert!(store.learning.snapshot().is_empty());
+        assert_eq!(Store::load(path).pinned().entries, store.pinned().entries);
+    }
+
+    #[test]
+    fn traditional_output_disambiguates_words_on_the_wire() {
+        use graver_tsf::KeyKind::*;
+        with_pinyin(
+            graver_ipc::Settings {
+                traditional: true,
+                ..Default::default()
+            },
+            |client| {
+                for (code, expected) in [
+                    ("toufa", "頭髮"),
+                    ("faxian", "發現"),
+                    ("ganzao", "乾燥"),
+                    ("ganhuo", "幹活"),
+                    ("huanghou", "皇后"),
+                    ("houmian", "後面"),
+                    ("miantiao", "麵條"),
+                    ("ruanjian", "軟件"),
+                ] {
+                    for (i, c) in code.char_indices() {
+                        let update = press(client, Char(c));
+                        if i + 1 == code.len() {
+                            assert_eq!(update.candidates[0], expected);
+                        }
+                    }
+                    assert_eq!(press(client, Space).commit.as_deref(), Some(expected));
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn learned_backspace_crosses_the_pipe_at_an_injected_three_second_boundary() {
+        use graver_tsf::KeyKind::*;
+        use std::sync::atomic::AtomicU64;
+        let name = unique_pipe_name("learning");
+        let dir = crate::settings::tests::TestDir::new();
+        let store = Store::load(dir.0.join("settings-v1.json"));
+        store
+            .save(graver_ipc::Settings {
+                learn: true,
+                traditional: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let start = Instant::now();
+        let millis = AtomicU64::new(0);
+        let mut pipe = create_pipe(&name).unwrap();
+        let client = graver_tsf::Session::connect(&name).unwrap();
+        connect(&mut pipe).unwrap();
+        thread::scope(|scope| {
+            let server = scope.spawn(|| {
+                session_with_clock(&mut pipe, &store, TIMEOUTS, || {
+                    start + Duration::from_millis(millis.load(Ordering::SeqCst))
+                })
+            });
+            let mut client = client;
+            assert!(client.start_pinyin().unwrap().traditional);
+            for (elapsed, kind, count) in [
+                (2999, Backspace, 0),
+                (3000, UndoLearning, 0),
+                (3001, Backspace, 1),
+                (0, UndoLearning, 1),
+            ] {
+                for ch in "zhongguo".chars() {
+                    press(&mut client, Char(ch));
+                }
+                let reply = press(&mut client, Space);
+                assert_eq!(reply.commit.as_deref(), Some("中國"));
+                assert!(reply.can_undo_learning);
+                assert!(store.learning.snapshot().contains_key("中国"));
+                millis.fetch_add(elapsed, Ordering::SeqCst);
+                for _ in 0..2 {
+                    let undone = press(&mut client, kind);
+                    assert!(
+                        !undone.consumed && !undone.can_undo_learning && undone.commit.is_none()
+                    );
+                    assert_eq!(
+                        store.learning.snapshot().get("中国").copied().unwrap_or(0),
+                        count
+                    );
+                }
+            }
+            drop(client);
+            server.join().unwrap().unwrap();
+        });
+        assert_eq!(store.learning.check(false).unwrap(), 1);
+        store.learning.delete("中国").unwrap();
+        assert_eq!(store.learning.check(false).unwrap(), 0);
+    }
+
+    #[test]
+    fn all_schemes_roundtrip_double_key_compositions_and_segment_undo() {
+        use graver_ipc::{InputMode, SchemeId};
+        use graver_tsf::KeyKind::*;
+        for (scheme, name, code) in [
+            (SchemeId::Xiaohe, "xiaohe", "nihc"),
+            (SchemeId::Xiaohe, "xiaohe", "nihk"),
+            (SchemeId::Ziranma, "ziranma", "nihk"),
+            (SchemeId::Ms2003, "ms2003", "nihk"),
+            (SchemeId::Sougou, "sougou", "nihk"),
+            (SchemeId::Abc, "abc", "nihk"),
+            (SchemeId::Custom, "custom", "nihc"),
+        ] {
+            let settings = graver_ipc::Settings {
+                input_mode: InputMode::Shuangpin,
+                shuangpin_scheme: scheme,
+                ..Default::default()
+            };
+            with_pinyin(settings, |client| {
+                for (index, ch) in code.char_indices() {
+                    let page = press(client, Char(ch));
+                    assert!(page.shuangpin);
+                    assert_eq!(page.shuangpin_scheme, name);
+                    assert_eq!(page.preedit, &code[..=index]);
+                    if index == code.len() - 1 {
+                        assert_eq!(page.candidates[0], "你好", "{name} {code}");
+                    }
+                }
+                press(client, Digit(0));
+                assert_eq!(press(client, Digit(1)).preedit, format!("你{}", &code[2..]));
+                assert_eq!(press(client, Backspace).preedit, code);
+                assert_eq!(press(client, Space).commit.as_deref(), Some("你好"));
+                if scheme == SchemeId::Xiaohe {
+                    for ch in "vsgb".chars() {
+                        press(client, Char(ch));
+                    }
+                    assert_eq!(press(client, Space).commit.as_deref(), Some("中国"));
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn shuangpin_templates_and_validate_only_do_not_change_the_custom_snapshot() {
+        let name = unique_pipe_name("schemes");
+        let server = serve_clients(&name, 1, 1);
+        let mut pipe = wait_client(&name);
+        let mut exchange = |r| roundtrip(&mut pipe, r);
+        let read = |scheme| Request::GetShuangpin {
+            v: 1,
+            id: 1,
+            scheme,
+        };
+        let initial = exchange(read(graver_ipc::SchemeId::Custom));
+        let Response::Shuangpin {
+            source,
+            revision,
+            recovered,
+            ..
+        } = exchange(read(graver_ipc::SchemeId::Ms2003))
+        else {
+            panic!("expected template")
+        };
+        assert_eq!((revision, recovered), (0, false));
+        let validate = |source| Request::SaveShuangpin {
+            v: 1,
+            id: 2,
+            source,
+            revision,
+            validate_only: true,
+        };
+        assert!(
+            matches!(exchange(validate(source.clone())),Response::Shuangpin{source:result,revision:0,..} if result == source)
+        );
+        assert!(
+            matches!(exchange(validate("initial n !".into())),Response::Error{message,..} if message.starts_with("shuangpin:invalid:"))
+        );
+        assert_eq!(exchange(read(graver_ipc::SchemeId::Custom)), initial);
+        drop(pipe);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn width_and_pairing_are_known_before_the_first_key() {
+        use graver_tsf::KeyKind::{Char, Digit};
+        let settings = graver_ipc::Settings {
+            auto_pair_punctuation: true,
+            ..Default::default()
+        };
+        with_pinyin(settings, |client| {
+            let update = press(client, Char('('));
+            assert_eq!(update.commit.as_deref(), Some("（）"));
+            assert_eq!(update.commit_cursor_back, 1);
+            assert_eq!(press(client, Char('n')).preedit, "n");
+        });
+        with_pinyin(
+            graver_ipc::Settings {
+                full_width: true,
+                ..settings
+            },
+            |client| {
+                let text: String = (0..4)
+                    .map(|n| press(client, Digit(n)).commit.unwrap())
+                    .collect();
+                assert_eq!(text, "０１２３");
+                assert_eq!(press(client, Char('a')).commit.as_deref(), Some("ａ"));
+            },
+        );
+        with_pinyin(
+            graver_ipc::Settings {
+                chinese_punctuation: false,
+                ..settings
+            },
+            |client| {
+                assert!(!press(client, Char('(')).consumed);
+            },
+        );
+    }
+
+    #[test]
+    fn paging_panel_and_short_page_actions_cross_the_real_pipe() {
+        use graver_tsf::KeyKind::*;
+        let settings = graver_ipc::Settings {
+            page_pgup_pgdn: false,
+            page_tab: true,
+            page_minus_equal: false,
+            page_comma_period: true,
+            page_brackets: true,
+            bracket_select: false,
+            second_third_semicolon_quote: true,
+            ..Default::default()
+        };
+        with_pinyin(settings, |client| {
+            for c in "shi".chars() {
+                press(client, Char(c));
+            }
+            assert!(!press(client, PageDown).consumed);
+            assert_eq!(press(client, PanelPageDown).page, 1);
+            assert_eq!(press(client, PanelPageUp).page, 0);
+            assert_eq!(press(client, Tab).page, 1);
+            assert_eq!(press(client, Char(',')).page, 0);
+            let next = press(client, Char(']'));
+            assert_eq!(next.page, 1);
+            assert_eq!(
+                press(client, Char('\'')).commit.as_ref(),
+                Some(&next.candidates[2])
+            );
+            for c in "iPhone".chars() {
+                press(client, Char(c));
+            }
+            for mark in [';', '\''] {
+                let update = press(client, Char(mark));
+                assert_eq!(update.preedit, "iPhone");
+                assert_eq!(update.candidates, ["iPhone"]);
+                assert!(update.consumed && update.commit.is_none());
+            }
+            assert_eq!(press(client, Enter).commit.as_deref(), Some("iPhone"));
+        });
+    }
+
+    #[test]
+    fn granular_fuzzy_pair_and_legacy_switch_reach_the_service() {
+        use graver_tsf::KeyKind::{Char, Escape};
+        for (z_zh, legacy) in [(false, false), (true, false), (false, true)] {
+            let settings = graver_ipc::Settings {
+                fuzzy: graver_ipc::FuzzyPairs {
+                    z_zh,
+                    ..Default::default()
+                },
+                fuzzy_retroflex: legacy,
+                page_size: 9,
+                ..Default::default()
+            };
+            with_pinyin(settings, |client| {
+                for (code, word, present) in [
+                    ("zongguo", "中国", z_zh || legacy),
+                    ("surufa", "输入法", legacy),
+                ] {
+                    let mut page = None;
+                    for ch in code.chars() {
+                        page = Some(press(client, Char(ch)));
+                    }
+                    assert_eq!(
+                        page.unwrap().candidates.iter().any(|text| text == word),
+                        present,
+                        "{code}"
+                    );
+                    press(client, Escape);
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn invalid_key_map_is_rejected_before_writing_and_the_connection_remains_usable() {
+        let name = unique_pipe_name("conflict");
+        let server = serve_clients(&name, 1, 1);
+        let mut pipe = wait_client(&name);
+        let save = Request::SaveSettings {
+            v: 1,
+            id: 1,
+            settings: graver_ipc::Settings {
+                page_brackets: true,
+                ..Default::default()
+            },
+        };
+        let mut exchange = |r| roundtrip(&mut pipe, r);
+        assert!(
+            matches!(exchange(save), Response::Error { id: 1, message, .. }
+            if message == "方括号不能同时用于翻页和以词定字。")
+        );
+        assert!(matches!(exchange(Request::GetSettings { v: 1, id: 2 }),
+            Response::Settings { id: 2, settings, .. } if settings == graver_ipc::Settings::default()));
+        let mut invalid = serde_json::to_value(graver_ipc::Settings::default()).unwrap();
+        invalid["ctrl_tab"] = "private draft".into();
+        let request = serde_json::json!({"op":"save_settings", "v":1, "id":3, "settings":invalid});
+        let frame = graver_ipc::encode_frame(request.to_string().as_bytes()).unwrap();
+        pipe.write_all(&frame, SHORT.io).unwrap();
+        assert!(
+            matches!(read_response(&mut pipe).unwrap(), Response::Error { id:3, message, .. }
+            if message.contains("Ctrl") && !message.contains("private draft"))
+        );
+        ping(&mut pipe);
+        drop(pipe);
+        server.join().unwrap();
     }
 
     const SHORT: Timeouts = Timeouts {

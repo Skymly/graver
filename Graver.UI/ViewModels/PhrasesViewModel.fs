@@ -14,7 +14,7 @@ exception private DraftException of string
 type PhrasesViewModel(client: Ipc.Client) as this =
     inherit ViewModelBase()
 
-    let mutable loaded: Ipc.Phrases option = None
+    let mutable loaded: Ipc.SourceDocument option = None
     let mutable source = ""
     let mutable busy = false
     let mutable discard = false
@@ -62,6 +62,13 @@ type PhrasesViewModel(client: Ipc.Client) as this =
                 this.Notify()
         }
 
+    member internal this.AcceptRead(result: Ipc.SourceDocument) =
+        loaded <- Some result
+        source <- result.Source
+        discard <- false
+        status <- if result.Recovered then "文件损坏，已回退。请核对后重新保存。" else "仅保存在本机，不上传。"
+        this.Notify()
+
     member private this.Reload() =
         if this.Dirty && not discard then
             discard <- true
@@ -71,10 +78,8 @@ type PhrasesViewModel(client: Ipc.Client) as this =
         else
             this.Run(fun () -> task {
                 let! result = client.ReadPhrases()
-                loaded <- Some result
-                source <- result.Source
-                discard <- false
-                return if result.Recovered then "文件损坏，已回退。请核对后重新保存。" else "仅保存在本机，不上传。"
+                this.AcceptRead(result)
+                return status
             })
 
     member private this.Save() =

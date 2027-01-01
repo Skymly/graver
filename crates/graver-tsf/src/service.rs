@@ -12,10 +12,13 @@ use windows::{
         Foundation::{E_FAIL, E_INVALIDARG, LPARAM, RECT, WPARAM},
         UI::{
             Input::KeyboardAndMouse::{
-                GetKeyState, GetKeyboardState, ToUnicode, VK_BACK, VK_CAPITAL, VK_CONTROL,
-                VK_DELETE, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_OEM_1,
-                VK_OEM_4, VK_OEM_6, VK_OEM_7, VK_OEM_MINUS, VK_OEM_PLUS, VK_PRIOR, VK_RETURN,
-                VK_RIGHT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_UP,
+                GetKeyState, GetKeyboardState, ToUnicode, VIRTUAL_KEY, VK_ADD, VK_BACK, VK_CAPITAL,
+                VK_CONTROL, VK_DECIMAL, VK_DELETE, VK_DIVIDE, VK_DOWN, VK_ESCAPE, VK_LEFT,
+                VK_LSHIFT, VK_LWIN, VK_MENU, VK_MULTIPLY, VK_NEXT, VK_NUMPAD0, VK_NUMPAD9,
+                VK_OEM_1, VK_OEM_2, VK_OEM_3, VK_OEM_4, VK_OEM_5, VK_OEM_6, VK_OEM_7, VK_OEM_102,
+                VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_NEC_EQUAL, VK_OEM_PERIOD, VK_OEM_PLUS, VK_PRIOR,
+                VK_RETURN, VK_RIGHT, VK_RSHIFT, VK_RWIN, VK_SEPARATOR, VK_SHIFT, VK_SPACE,
+                VK_SUBTRACT, VK_TAB, VK_UP,
             },
             TextServices::{
                 ITfComposition, ITfCompositionSink, ITfCompositionSink_Impl, ITfContext,
@@ -25,8 +28,8 @@ use windows::{
                 ITfTextInputProcessorEx, ITfTextInputProcessorEx_Impl, ITfThreadMgr,
                 ITfThreadMgrEventSink, ITfThreadMgrEventSink_Impl, TF_AE_NONE, TF_ANCHOR_END,
                 TF_ANCHOR_START, TF_ES_READWRITE, TF_IAS_QUERYONLY, TF_INVALID_COOKIE,
-                TF_SD_READONLY, TF_SELECTION, TF_SELECTIONSTYLE, TF_TMF_SECUREMODE,
-                TF_TMF_UIELEMENTENABLEDONLY,
+                TF_SD_READONLY, TF_SELECTION, TF_SELECTIONSTYLE, TF_TF_MOVESTART,
+                TF_TMF_SECUREMODE, TF_TMF_UIELEMENTENABLEDONLY,
             },
             WindowsAndMessaging::{ES_PASSWORD, GWL_STYLE, GetClassNameW, GetWindowLongW},
         },
@@ -51,6 +54,50 @@ enum Language {
     English,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct InputSettings {
+    chinese_punctuation: bool,
+    full_width: bool,
+    auto_pair_punctuation: bool,
+    page_pgup_pgdn: bool,
+    page_minus_equal: bool,
+    page_comma_period: bool,
+    page_brackets: bool,
+    page_tab: bool,
+    bracket_select: bool,
+    second_third_semicolon_quote: bool,
+}
+
+impl From<&CompositionUpdate> for InputSettings {
+    fn from(update: &CompositionUpdate) -> Self {
+        Self {
+            chinese_punctuation: update.chinese_punctuation,
+            full_width: update.full_width,
+            auto_pair_punctuation: update.auto_pair_punctuation,
+            page_pgup_pgdn: update.page_pgup_pgdn,
+            page_minus_equal: update.page_minus_equal,
+            page_comma_period: update.page_comma_period,
+            page_brackets: update.page_brackets,
+            page_tab: update.page_tab,
+            bracket_select: update.bracket_select,
+            second_third_semicolon_quote: update.second_third_semicolon_quote,
+        }
+    }
+}
+
+impl Default for InputSettings {
+    fn default() -> Self {
+        Self::from(&CompositionUpdate::default())
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Prediction {
+    Pass,
+    Eat,
+    CheckDigit,
+}
+
 #[derive(Default)]
 struct Shared {
     client_id: Cell<u32>,
@@ -65,11 +112,14 @@ struct Shared {
     pending: Cell<Option<KeyRequest>>,
     last_try: Cell<Option<Instant>>,
     erased_at: Cell<Option<Instant>>,
+    learned_at: Cell<Option<Instant>>,
     epoch: Cell<u64>,
     active: Cell<bool>,
     editing: Cell<bool>,
     visible: RefCell<String>,
+    anchor: Cell<Option<RECT>>,
     language: RefCell<Language>,
+    settings: Cell<InputSettings>,
     shift: Cell<bool>,
 }
 
@@ -133,7 +183,10 @@ impl Shared {
         self.epoch.set(self.epoch.get().wrapping_add(1));
         self.active.set(false);
         self.editing.set(false);
+        self.shift.set(false);
+        self.settings.set(InputSettings::default());
         self.visible.borrow_mut().clear();
+        self.anchor.set(None);
         self.pending.set(None);
         self.waiting.take();
         self.idle.take();
@@ -141,9 +194,25 @@ impl Shared {
         self.context.take();
         self.last_try.set(None);
         self.erased_at.set(None);
+        self.learned_at.set(None);
         if let Some(panel) = self.panel() {
             panel.hide();
         }
+    }
+
+    fn take_learning_signal(&self, key: &KeyRequest, repeat: bool) -> bool {
+        let Some(at) = self.learned_at.take() else {
+            return false;
+        };
+        !repeat
+            && !self.active.get()
+            && !self.editing.get()
+            && self.pending.get().is_none()
+            && !key.ctrl
+            && !key.alt
+            && !key.shift
+            && key.kind == KeyKind::Backspace
+            && at.elapsed() <= Duration::from_secs(3)
     }
 
     fn pump(&self) -> bool {
@@ -166,21 +235,70 @@ impl Shared {
         if self.queue.borrow().len() >= 128 {
             return false;
         }
-        if matches!(key.kind, KeyKind::Char(_)) {
-            self.active.set(true);
-        } else if matches!(key.kind, KeyKind::Escape | KeyKind::Enter) {
-            self.active.set(false);
-        }
         self.queue.borrow_mut().push_back(key);
+        self.reconcile_activity(&self.visible.borrow());
         self.pump()
+    }
+
+    fn reconcile_activity(&self, preedit: &str) {
+        let settings = self.settings.get();
+        let queue = self.queue.borrow();
+        let mut active = !preedit.is_empty();
+        // A separator can still be part of the composition. Until the next
+        // reply, keep subsequent digits and shifted symbols in the same queue.
+        let mut address = preedit.contains(['@', ':', '.']);
+        let mut head = preedit.to_owned();
+        for key in self.pending.get().iter().chain(queue.iter()) {
+            if let KeyKind::Char(ch) = key.kind {
+                if head.starts_with('v')
+                    && ".:-+*/()".contains(ch)
+                    && head[1..]
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || b".:-+*/()".contains(&b))
+                {
+                    continue;
+                }
+                if active && !address {
+                    address = match ch {
+                        '@' => true,
+                        ':' => {
+                            matches!(head.to_ascii_lowercase().as_str(), "http" | "https" | "ftp")
+                        }
+                        '.' => matches!(
+                            head.to_ascii_lowercase().as_str(),
+                            "www" | "mail" | "news" | "bbs" | "blog"
+                        ),
+                        _ => false,
+                    };
+                }
+                if address {
+                    continue;
+                }
+                // Paging and selection do not insert their punctuation into
+                // the address prefix. Only a syllable separator can do so.
+                if ch.is_ascii_alphabetic()
+                    || (ch == '\'' && !settings.second_third_semicolon_quote)
+                {
+                    head.push(ch);
+                }
+            }
+            active = settings.active_after(active, key.kind);
+            if !active {
+                address = false;
+                head.clear();
+            }
+        }
+        self.active.set(active);
+        if !active && queue.is_empty() {
+            self.context.take();
+        }
     }
 
     fn accepts(&self, scope: Scope) -> bool {
         match scope {
             Scope::Allowed => true,
-            Scope::Unavailable => false,
+            Scope::Unavailable | Scope::AfterDigit => false,
             Scope::Blocked => {
-                self.shift.set(false);
                 self.cancel();
                 false
             }
@@ -189,6 +307,16 @@ impl Shared {
 
     fn finishing(&self) -> bool {
         matches!(*self.language.borrow(), Language::Finishing(_))
+    }
+
+    fn enter_english(&self) -> Language {
+        self.learned_at.set(None);
+        // Reset quotes on the worker, after all Chinese keys and before the
+        // next one. Reconnecting here would lose an immediate second Shift.
+        if let Some(connection) = self.idle.borrow_mut().as_mut() {
+            connection.reset_before_next_key();
+        }
+        self.language.replace(Language::English)
     }
 
     fn toggle_language(&self) -> bool {
@@ -200,14 +328,19 @@ impl Shared {
         {
             return false;
         }
-        let mut language = self.language.borrow_mut();
-        *language = if self.pending.get().is_some() || self.editing.get() {
-            Language::Finishing(String::new())
-        } else if *language == Language::English {
-            Language::Chinese
+        if self
+            .pending
+            .get()
+            .is_some_and(|key| key.kind != KeyKind::UndoLearning)
+            || !self.queue.borrow().is_empty()
+            || self.editing.get()
+        {
+            self.language.replace(Language::Finishing(String::new()));
+        } else if *self.language.borrow() == Language::English {
+            self.language.replace(Language::Chinese);
         } else {
-            Language::English
-        };
+            self.enter_english();
+        }
         true
     }
 
@@ -229,7 +362,7 @@ impl Shared {
         if !self.queue.borrow().is_empty() || !self.finishing() {
             return None;
         }
-        let Language::Finishing(tail) = self.language.replace(Language::English) else {
+        let Language::Finishing(tail) = self.enter_english() else {
             return None;
         };
         Some(tail)
@@ -237,13 +370,25 @@ impl Shared {
 
     fn notify(self: &Rc<Self>, sink: &ITfCompositionSink, click: Option<KeyKind>) {
         if let Some(kind) = click {
-            if self.active.get() && self.pending.get().is_none() && !self.editing.get() {
-                self.enqueue(KeyRequest {
+            if [VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN]
+                .iter()
+                .any(|vk| key_down(vk.0))
+            {
+                return;
+            }
+            if self.active.get()
+                && self.pending.get().is_none()
+                && !self.editing.get()
+                && self.queue.borrow().is_empty()
+                && !self.finishing()
+                && !self.enqueue(KeyRequest {
                     kind,
                     shift: false,
                     ctrl: false,
                     alt: false,
-                });
+                })
+            {
+                self.cancel();
             }
             return;
         }
@@ -262,10 +407,48 @@ impl Shared {
         };
         self.waiting.take();
         let key = self.pending.take();
+        // start_pinyin carries the initial snapshot but has no key decision.
+        self.settings.set(InputSettings::from(&update));
         if connection.session_open() {
             self.idle.replace(Some(connection));
         }
         let Some(mut decision) = decision else { return };
+        if key.is_some_and(|key| key.kind.menu_action()) {
+            // Only redraw at the last measured caret. No edit session, literal
+            // fallback or key replay may be caused by a context action.
+            if self.idle.borrow().is_none() {
+                self.cancel();
+                return;
+            }
+            if let (Some(panel), Some(anchor)) = (self.panel(), self.anchor.get()) {
+                panel.show(anchor, &update);
+            }
+            self.reconcile_activity(&update.preedit);
+            if !self.pump() {
+                self.cancel();
+            }
+            return;
+        }
+        if key.is_some_and(|key| key.kind == KeyKind::UndoLearning) {
+            // A notification can never request an edit on the host document.
+            if self.idle.borrow().is_some() {
+                if *self.language.borrow() == Language::English
+                    && let Some(connection) = self.idle.borrow_mut().as_mut()
+                {
+                    connection.reset_before_next_key();
+                }
+                self.reconcile_activity("");
+                if !self.pump() {
+                    self.cancel();
+                }
+                return;
+            }
+            if self.queue.borrow().is_empty() {
+                self.reset();
+                return;
+            }
+            decision = KeyDecision::ReturnToHost;
+        }
         if key.is_some_and(|key| key.kind == KeyKind::Backspace)
             && update.consumed
             && update.preedit.is_empty()
@@ -287,10 +470,7 @@ impl Shared {
             {
                 // A repeated editing key can be queued before the preceding
                 // backspace reply tells the apartment that the code is empty.
-                if self.queue.borrow().is_empty() && update.preedit.is_empty() {
-                    self.active.set(false);
-                    self.context.take();
-                }
+                self.reconcile_activity(&update.preedit);
                 if !self.pump() {
                     self.cancel();
                 }
@@ -319,6 +499,9 @@ impl Shared {
             self.cancel();
             return;
         }
+        // A subsequent key can arrive while the host defers this edit. Its
+        // prediction starts at this reply, not at the previous visible range.
+        self.visible.replace(update.preedit.clone());
         self.editing.set(true);
         let edit: ITfEditSession = ApplyEdit {
             context: context.clone(),
@@ -378,15 +561,14 @@ impl ITfEditSession_Impl for EndEdit_Impl {
 
 impl TextService_Impl {
     fn lose_focus(&self) {
-        self.shared.shift.set(false);
-        self.shared.erased_at.set(None);
-        if self.shared.context.borrow().is_some() {
-            self.shared.cancel();
-        }
+        // Even an idle session owns quote state. A new focus also needs a
+        // fresh settings snapshot before predicting the first key.
+        self.shared.cancel();
     }
 
     fn guard_backspace(&self, key: &KeyRequest, lparam: LPARAM) -> bool {
         key.kind == KeyKind::Backspace
+            && !key.shift
             && lparam.0 & (1 << 30) != 0
             && !self.shared.active.get()
             && self
@@ -403,31 +585,61 @@ impl TextService_Impl {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> bool {
-        if key.ctrl || key.alt || key_down(VK_LWIN.0) || key_down(VK_RWIN.0) {
+        if is_shift(wparam.0) {
             return false;
         }
-        if self.shared.finishing() {
-            return self.ready_for_input(context)
-                && self.shared.finishing()
-                && printable(wparam, lparam).is_some();
-        }
-        if key.shift
+        // Also disarm on repeats and direct OnKeyDown, even for passthrough keys.
+        self.shared.shift.set(false);
+        let undo = self
+            .shared
+            .take_learning_signal(key, lparam.0 & (1 << 30) != 0);
+        if key.ctrl
+            || key.alt
+            || key_down(VK_LWIN.0)
+            || key_down(VK_RWIN.0)
             || *self.shared.language.borrow() == Language::English
             || unsafe { GetKeyState(i32::from(VK_CAPITAL.0)) } & 1 != 0
             || !self.ready_for_input(context)
         {
             return false;
         }
-        self.guard_backspace(key, lparam)
-            || preview_eaten(
-                true,
-                !self.shared.active.get(),
-                preview_kind(key),
-                KeyModifiers {
-                    ctrl: key.ctrl,
-                    alt: key.alt,
-                },
-            )
+        if undo {
+            // A pass-through key only reaches OnTestKeyDown. Notify the same
+            // session once, without swallowing Backspace or crossing focus.
+            if self.allowed(context, false)
+                && !self.shared.enqueue(KeyRequest {
+                    kind: KeyKind::UndoLearning,
+                    ..*key
+                })
+            {
+                self.lose_focus();
+            }
+            return false;
+        }
+        let prediction = if self.shared.finishing() {
+            if printable(wparam, lparam).is_none() {
+                return false;
+            }
+            Prediction::Eat
+        } else if self.guard_backspace(key, lparam) {
+            Prediction::Eat
+        } else {
+            self.shared
+                .settings
+                .get()
+                .predict(self.shared.active.get(), key)
+        };
+        prediction != Prediction::Pass
+            && self.allowed(context, prediction == Prediction::CheckDigit)
+    }
+
+    fn allowed(&self, context: Option<&ITfContext>, check_digit: bool) -> bool {
+        // Preview and dispatch both check the selection. The synchronous read
+        // may reenter the apartment and change focus before it returns.
+        let Some(context) = context else { return false };
+        let epoch = self.shared.epoch.get();
+        let scope = crate::scope::check(context, self.shared.client_id.get(), check_digit);
+        epoch == self.shared.epoch.get() && self.shared.accepts(scope)
     }
 
     fn can_toggle_language(&self, context: Option<&ITfContext>) -> bool {
@@ -438,6 +650,7 @@ impl TextService_Impl {
             && !key_down(VK_LWIN.0)
             && !key_down(VK_RWIN.0)
             && self.ready_for_input(context)
+            && self.allowed(context, false)
     }
 
     fn ready_for_input(&self, context: Option<&ITfContext>) -> bool {
@@ -529,7 +742,13 @@ impl ITfThreadMgrEventSink_Impl for TextService_Impl {
     }
     fn OnPopContext(&self, context: Ref<ITfContext>) -> windows_core::Result<()> {
         crate::com(|| {
-            if self.shared.context.borrow().as_ref() == context.as_ref() {
+            if self
+                .shared
+                .context
+                .borrow()
+                .as_ref()
+                .is_none_or(|current| Some(current) == context.as_ref())
+            {
                 self.lose_focus();
                 self.shared.connect();
             };
@@ -589,7 +808,6 @@ impl ITfTextInputProcessor_Impl for TextService_Impl {
             self.shared.cancel();
             self.shared.panel.take();
             self.shared.language.replace(Language::Chinese);
-            self.shared.shift.set(false);
             Ok(())
         })
     }
@@ -633,14 +851,15 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
             let key = current_key(wparam.0 as u32);
             if lparam.0 & (1 << 30) == 0 {
                 self.shared.erased_at.set(None);
-                self.shared.shift.set(
-                    wparam.0 == VK_SHIFT.0 as usize
-                        && !key.ctrl
-                        && !key.alt
-                        && !key_down(VK_LWIN.0)
-                        && !key_down(VK_RWIN.0)
-                        && self.ready_for_input(pic.as_ref()),
-                );
+                if is_shift(wparam.0) {
+                    let mut state = [0; 256];
+                    self.shared.shift.set(
+                        !self.shared.finishing()
+                            && unsafe { GetKeyboardState(&mut state) }.is_ok()
+                            && shift_alone(&state)
+                            && self.ready_for_input(pic.as_ref()),
+                    );
+                }
             }
             Ok(self.wants(pic.as_ref(), &key, wparam, lparam).into())
         })
@@ -652,9 +871,7 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
         wparam: WPARAM,
         _lparam: LPARAM,
     ) -> windows_core::Result<BOOL> {
-        crate::com(|| {
-            Ok((wparam.0 == VK_SHIFT.0 as usize && self.can_toggle_language(pic.as_ref())).into())
-        })
+        crate::com(|| Ok((is_shift(wparam.0) && self.can_toggle_language(pic.as_ref())).into()))
     }
 
     fn OnKeyDown(
@@ -674,13 +891,7 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
             let Some(context) = pic.as_ref() else {
                 return Ok(false.into());
             };
-            let epoch = self.shared.epoch.get();
-            let scope = crate::scope::check(context, self.shared.client_id.get());
-            // RequestEditSession can reenter the apartment and change focus or
-            // finish the language switch before this dispatch resumes.
-            if epoch != self.shared.epoch.get() || !self.shared.accepts(scope) {
-                return Ok(false.into());
-            }
+            // The scope read may have finished the language switch.
             if self.shared.finishing() {
                 return Ok(printable(wparam, lparam)
                     .is_some_and(|s| self.shared.defer_literal(&s))
@@ -705,17 +916,12 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
         _lparam: LPARAM,
     ) -> windows_core::Result<BOOL> {
         crate::com(|| {
-            if wparam.0 != VK_SHIFT.0 as usize {
+            if !is_shift(wparam.0) {
                 return Ok(false.into());
             }
             let toggle = self.can_toggle_language(pic.as_ref());
             self.shared.shift.set(false);
-            if !toggle
-                || !pic.as_ref().is_some_and(|context| {
-                    self.shared
-                        .accepts(crate::scope::check(context, self.shared.client_id.get()))
-                })
-            {
+            if !toggle {
                 return Ok(false.into());
             }
             if !self.shared.toggle_language() {
@@ -773,12 +979,18 @@ impl ITfEditSession_Impl for ApplyEdit_Impl {
             let mut result = match &self.decision {
                 KeyDecision::ReturnToHost => Ok(()),
                 KeyDecision::UpdatePreedit(text) if text.is_empty() => {
-                    finish(ec, &self.context, &self.shared, "")
+                    finish(ec, &self.context, &self.shared, "", 0)
                 }
                 KeyDecision::UpdatePreedit(_) => {
                     set_preedit(ec, &self.context, &self.shared, &self.sink, &self.update)
                 }
-                KeyDecision::CommitAndEnd(text) => finish(ec, &self.context, &self.shared, text),
+                KeyDecision::CommitAndEnd(text) => finish(
+                    ec,
+                    &self.context,
+                    &self.shared,
+                    text,
+                    self.update.commit_cursor_back,
+                ),
             };
             if result.is_ok()
                 && self.epoch == self.shared.epoch.get()
@@ -786,17 +998,18 @@ impl ITfEditSession_Impl for ApplyEdit_Impl {
                 && let Some(tail) = self.shared.after_commit()
                 && !tail.is_empty()
             {
-                result = finish(ec, &self.context, &self.shared, &tail);
+                result = finish(ec, &self.context, &self.shared, &tail, 0);
             }
             if self.epoch == self.shared.epoch.get() {
                 self.shared.editing.set(false);
-                self.shared.visible.replace(self.update.preedit.clone());
-                if self.shared.queue.borrow().is_empty() {
-                    self.shared.active.set(!self.update.preedit.is_empty());
-                    if !self.shared.active.get() {
-                        self.shared.context.take();
-                    }
+                if result.is_ok()
+                    && self.update.can_undo_learning
+                    && self.shared.queue.borrow().is_empty()
+                    && *self.shared.language.borrow() == Language::Chinese
+                {
+                    self.shared.learned_at.set(Some(Instant::now()));
                 }
+                self.shared.reconcile_activity(&self.update.preedit);
                 if result.is_err() || self.shared.idle.borrow().is_none() || !self.shared.pump() {
                     self.shared.cancel();
                 }
@@ -853,32 +1066,75 @@ fn set_preedit(
                 return Ok(());
             }
         }
+        shared.anchor.set(Some(rect));
         panel.show(rect, update);
     }
     Ok(())
 }
 
-fn finish(ec: u32, context: &ITfContext, shared: &Shared, text: &str) -> windows_core::Result<()> {
+fn finish(
+    ec: u32,
+    context: &ITfContext,
+    shared: &Shared,
+    text: &str,
+    cursor_back: usize,
+) -> windows_core::Result<()> {
+    shared.anchor.set(None);
     if let Some(panel) = shared.panel() {
         panel.hide();
     }
-    if let Some(composition) = shared.composition.take() {
+    let text = utf16(text);
+    let range = if let Some(composition) = shared.composition.take() {
         let range = unsafe { composition.GetRange() }?;
         unsafe {
-            let result = range.SetText(ec, 0, &utf16(text));
+            let result = range.SetText(ec, 0, &text);
             composition.EndComposition(ec)?;
             result?;
-            range.Collapse(ec, TF_ANCHOR_END)?;
         }
-        return set_selection(ec, context, &range);
-    }
-    if !text.is_empty() {
+        range
+    } else if text.is_empty() {
+        return Ok(());
+    } else {
         let insert = context.cast::<ITfInsertAtSelection>()?;
-        let range = unsafe { insert.InsertTextAtSelection(ec, Default::default(), &utf16(text))? };
-        unsafe { range.Collapse(ec, TF_ANCHOR_END)? };
-        set_selection(ec, context, &range)?;
+        unsafe { insert.InsertTextAtSelection(ec, Default::default(), &text)? }
+    };
+
+    // The text has already been written. Only retry selection, never insertion.
+    if let Some(prefix) = commit_prefix(&text, cursor_back)
+        && select_after_prefix(ec, context, &range, prefix).is_ok()
+    {
+        return Ok(());
     }
-    Ok(())
+    unsafe { range.Collapse(ec, TF_ANCHOR_END)? };
+    set_selection(ec, context, &range)
+}
+
+fn commit_prefix(text: &[u16], cursor_back: usize) -> Option<&[u16]> {
+    let offset = text.len().checked_sub(cursor_back)?;
+    // Zero uses the normal end anchor; never split a surrogate pair.
+    let next = text.get(offset)?;
+    (!(0xdc00..=0xdfff).contains(next)).then_some(&text[..offset])
+}
+
+fn select_after_prefix(
+    ec: u32,
+    context: &ITfContext,
+    range: &ITfRange,
+    prefix: &[u16],
+) -> windows_core::Result<()> {
+    let caret = unsafe { range.Clone()? };
+    if !prefix.is_empty() {
+        // MOVESTART without IGNOREEND advances only within the inserted range.
+        // A host may have shortened or normalized the text during insertion.
+        let mut actual = vec![0; prefix.len()];
+        let mut read = 0;
+        unsafe { caret.GetText(ec, TF_TF_MOVESTART, &mut actual, &mut read)? };
+        if read as usize != prefix.len() || actual != prefix {
+            return Err(E_FAIL.into());
+        }
+    }
+    unsafe { caret.Collapse(ec, TF_ANCHOR_START)? };
+    set_selection(ec, context, &caret)
 }
 
 fn set_selection(ec: u32, context: &ITfContext, range: &ITfRange) -> windows_core::Result<()> {
@@ -897,44 +1153,60 @@ fn set_selection(ec: u32, context: &ITfContext, range: &ITfRange) -> windows_cor
 }
 
 pub(crate) fn map_virtual_key(vk: u32, shift: bool, ctrl: bool, alt: bool) -> KeyRequest {
-    let modifiers = (shift, ctrl, alt);
-    let kind = match vk {
-        value if value == u32::from(VK_BACK.0) => KeyKind::Backspace,
-        value if value == u32::from(VK_ESCAPE.0) => KeyKind::Escape,
-        value if value == u32::from(VK_SPACE.0) => KeyKind::Space,
-        value if value == u32::from(VK_RETURN.0) => KeyKind::Enter,
-        value if value == u32::from(VK_LEFT.0) => KeyKind::Left,
-        value if value == u32::from(VK_RIGHT.0) => KeyKind::Right,
-        value if value == u32::from(VK_UP.0) => KeyKind::Up,
-        value if value == u32::from(VK_DOWN.0) => KeyKind::Down,
-        value if value == u32::from(VK_OEM_1.0) => KeyKind::Down,
-        value if value == u32::from(VK_OEM_4.0) => KeyKind::Char('['),
-        value if value == u32::from(VK_OEM_6.0) => KeyKind::Char(']'),
-        value if value == u32::from(VK_OEM_7.0) => KeyKind::Char('\''),
-        value if value == u32::from(VK_DELETE.0) => KeyKind::Delete,
-        value if value == u32::from(VK_PRIOR.0) || value == u32::from(VK_OEM_MINUS.0) => {
-            KeyKind::PageUp
+    let symbol = |plain, shifted| KeyKind::Char(if shift { shifted } else { plain });
+    let kind = match VIRTUAL_KEY(u16::try_from(vk).unwrap_or_default()) {
+        VK_BACK => KeyKind::Backspace,
+        VK_ESCAPE => KeyKind::Escape,
+        VK_SPACE => KeyKind::Space,
+        VK_RETURN => KeyKind::Enter,
+        VK_LEFT => KeyKind::Left,
+        VK_RIGHT => KeyKind::Right,
+        VK_UP => KeyKind::Up,
+        VK_DOWN => KeyKind::Down,
+        VK_DELETE => KeyKind::Delete,
+        VK_PRIOR => KeyKind::PageUp,
+        VK_NEXT => KeyKind::PageDown,
+        VK_TAB => KeyKind::Tab,
+        VK_OEM_1 => symbol(';', ':'),
+        VK_OEM_PLUS => symbol('=', '+'),
+        VK_OEM_COMMA => symbol(',', '<'),
+        VK_OEM_MINUS => symbol('-', '_'),
+        VK_OEM_PERIOD => symbol('.', '>'),
+        VK_OEM_2 => symbol('/', '?'),
+        VK_OEM_3 => symbol('`', '~'),
+        VK_OEM_4 => symbol('[', '{'),
+        VK_OEM_5 | VK_OEM_102 => symbol('\\', '|'),
+        VK_OEM_6 => symbol(']', '}'),
+        VK_OEM_7 => symbol('\'', '"'),
+        VK_MULTIPLY => KeyKind::Char('*'),
+        VK_ADD => KeyKind::Char('+'),
+        VK_SEPARATOR => KeyKind::Char(','),
+        VK_SUBTRACT => KeyKind::Char('-'),
+        VK_DECIMAL => KeyKind::Char('.'),
+        VK_DIVIDE => KeyKind::Char('/'),
+        VK_OEM_NEC_EQUAL => KeyKind::Char('='),
+        VIRTUAL_KEY(code) if (VK_NUMPAD0.0..=VK_NUMPAD9.0).contains(&code) => {
+            KeyKind::Digit((code - VK_NUMPAD0.0) as u8)
         }
-        value if value == u32::from(VK_NEXT.0) || value == u32::from(VK_OEM_PLUS.0) => {
-            KeyKind::PageDown
-        }
-        value if (0x30..=0x39).contains(&value) => KeyKind::Digit((value - 0x30) as u8),
-        value if (0x41..=0x5A).contains(&value) => {
-            let ascii = value as u8;
-            let ch = if shift {
-                char::from(ascii)
+        VIRTUAL_KEY(0x30..=0x39) => {
+            let n = vk as u8 - b'0';
+            if shift {
+                KeyKind::Char(b")!@#$%^&*("[usize::from(n)].into())
             } else {
-                char::from(ascii).to_ascii_lowercase()
-            };
-            KeyKind::Char(ch)
+                KeyKind::Digit(n)
+            }
+        }
+        VIRTUAL_KEY(0x41..=0x5a) => {
+            let upper = char::from(vk as u8);
+            symbol(upper.to_ascii_lowercase(), upper)
         }
         _ => KeyKind::Other,
     };
     KeyRequest {
         kind,
-        shift: modifiers.0,
-        ctrl: modifiers.1,
-        alt: modifiers.2,
+        shift,
+        ctrl,
+        alt,
     }
 }
 
@@ -971,23 +1243,79 @@ fn key_down(vk: u16) -> bool {
     state < 0
 }
 
-fn preview_kind(key: &KeyRequest) -> PreviewKey {
-    match key.kind {
-        KeyKind::Char('\'' | '[' | ']')
-        | KeyKind::Up
-        | KeyKind::Down
-        | KeyKind::Left
-        | KeyKind::Right
-        | KeyKind::Digit(0..=9)
-        | KeyKind::PageUp
-        | KeyKind::PageDown
-        | KeyKind::Delete => PreviewKey::Editing,
-        KeyKind::Char(_) => PreviewKey::Char,
-        KeyKind::Backspace => PreviewKey::Backspace,
-        KeyKind::Escape => PreviewKey::Escape,
-        KeyKind::Space => PreviewKey::Space,
-        KeyKind::Enter => PreviewKey::Enter,
-        _ => PreviewKey::Other,
+fn is_shift(vk: usize) -> bool {
+    [VK_SHIFT, VK_LSHIFT, VK_RSHIFT]
+        .iter()
+        .any(|key| vk == usize::from(key.0))
+}
+
+fn shift_alone(state: &[u8; 256]) -> bool {
+    state[VK_LSHIFT.0 as usize] & state[VK_RSHIFT.0 as usize] & 0x80 == 0
+        && state
+            .iter()
+            .enumerate()
+            .all(|(vk, bits)| bits & 0x80 == 0 || is_shift(vk))
+}
+
+impl InputSettings {
+    fn predict(self, active: bool, key: &KeyRequest) -> Prediction {
+        let kind = match key.kind {
+            KeyKind::Char(' '..='~') | KeyKind::Digit(0..=9) | KeyKind::Space
+                if self.full_width =>
+            {
+                PreviewKey::Char
+            }
+            KeyKind::Char(ch) if ch.is_ascii_punctuation() => {
+                if self.chinese_punctuation && ",.?!:;\"'()[]<>\\^_~$".contains(ch) {
+                    PreviewKey::Char
+                } else {
+                    PreviewKey::Editing
+                }
+            }
+            KeyKind::Char('A'..='Z') => PreviewKey::Editing,
+            KeyKind::Tab if self.page_tab => PreviewKey::Editing,
+            _ if key.shift => PreviewKey::Other,
+            KeyKind::Char('a'..='z') => PreviewKey::Char,
+            KeyKind::PageUp | KeyKind::PageDown if self.page_pgup_pgdn => PreviewKey::Editing,
+            KeyKind::Up
+            | KeyKind::Down
+            | KeyKind::Left
+            | KeyKind::Right
+            | KeyKind::Digit(0..=9)
+            | KeyKind::PanelPageUp
+            | KeyKind::PanelPageDown
+            | KeyKind::Delete => PreviewKey::Editing,
+            KeyKind::Backspace => PreviewKey::Backspace,
+            KeyKind::Escape => PreviewKey::Escape,
+            KeyKind::Space => PreviewKey::Space,
+            KeyKind::Enter => PreviewKey::Enter,
+            _ => PreviewKey::Other,
+        };
+        let modifiers = KeyModifiers {
+            ctrl: key.ctrl,
+            alt: key.alt,
+        };
+        if !preview_eaten(true, !active, kind, modifiers) {
+            Prediction::Pass
+        } else if !active && !self.full_width && matches!(key.kind, KeyKind::Char('.' | ':')) {
+            Prediction::CheckDigit
+        } else {
+            Prediction::Eat
+        }
+    }
+
+    // Predict only definite transitions while replies are in flight. Selection,
+    // segment edits and navigation remain active until the engine says otherwise.
+    fn active_after(self, active: bool, kind: KeyKind) -> bool {
+        match kind {
+            KeyKind::Char('a'..='z') => active || !self.full_width,
+            KeyKind::Char('A'..='Z' | ';' | '\'') => active,
+            KeyKind::Char('-' | '=') => active && self.page_minus_equal,
+            KeyKind::Char(',' | '.') => active && self.page_comma_period,
+            KeyKind::Char('[' | ']') => active && (self.page_brackets || self.bracket_select),
+            KeyKind::Char(_) | KeyKind::Escape | KeyKind::Enter => false,
+            _ => active,
+        }
     }
 }
 
@@ -1025,6 +1353,152 @@ mod tests {
         assert!(!shared.accepts(Scope::Blocked));
         assert!(!shared.active.get());
         assert!(shared.visible.borrow().is_empty());
+    }
+
+    #[test]
+    fn numeric_separator_bypass_is_local_and_only_applies_when_idle() {
+        let shared = Shared::default();
+        let chinese = InputSettings {
+            chinese_punctuation: true,
+            ..Default::default()
+        };
+        for (vk, shift) in [
+            (VK_OEM_PERIOD, false),
+            (VK_DECIMAL, false),
+            (VK_OEM_1, true),
+        ] {
+            let key = map_virtual_key(vk.0.into(), shift, false, false);
+            assert_eq!(chinese.predict(false, &key), Prediction::CheckDigit);
+            assert_eq!(chinese.predict(true, &key), Prediction::Eat);
+            assert_eq!(
+                InputSettings::default().predict(false, &key),
+                Prediction::Pass
+            );
+        }
+        assert!(!shared.accepts(Scope::AfterDigit));
+        assert!(!shared.accepts(Scope::Unavailable));
+        assert!(shared.accepts(Scope::Allowed));
+    }
+
+    #[test]
+    fn handshake_and_updates_refresh_settings_until_idle_focus_loss() {
+        let _lock = crate::tests::COM_TEST.lock().unwrap();
+        let name = unique_pipe_name("Snapshot");
+        let ready = AtomicBool::new(false);
+        let connects = AtomicU32::new(0);
+        thread::scope(|scope| {
+            let server = scope.spawn(|| stub_hold(&name, &ready, &connects));
+            wait_ready(&server, &ready);
+            let tip = TextService::production();
+            let shared = tip.shared.clone();
+            let sink: ITfCompositionSink = tip.into();
+            let deliver = |connection, decision, update| {
+                let (tx, rx) = std::sync::mpsc::channel();
+                tx.send(Reply {
+                    connection,
+                    decision,
+                    update,
+                })
+                .unwrap();
+                shared.waiting.replace(Some(rx));
+                shared.notify(&sink, None);
+            };
+            let mut connection = Connection::new(&name);
+            connection.activate_session();
+            let crate::ClientResponse::Update(initial) = crate::protocol::parse_response(
+                br#"{"op":"update","v":1,"id":1,"preedit":"","candidates":[],"commit":null,
+                    "consumed":false,"chinese_punctuation":true,"auto_pair_punctuation":true,
+                    "page_pgup_pgdn":false,"page_minus_equal":false,"page_comma_period":true,
+                    "page_brackets":true,"page_tab":true,"bracket_select":false,
+                    "second_third_semicolon_quote":true}"#,
+            )
+            .unwrap() else {
+                panic!("missing handshake update")
+            };
+            deliver(connection, None, initial);
+            assert_eq!(
+                shared.settings.get(),
+                InputSettings {
+                    chinese_punctuation: true,
+                    full_width: false,
+                    auto_pair_punctuation: true,
+                    page_pgup_pgdn: false,
+                    page_minus_equal: false,
+                    page_comma_period: true,
+                    page_brackets: true,
+                    page_tab: true,
+                    bracket_select: false,
+                    second_third_semicolon_quote: true,
+                }
+            );
+            deliver(
+                shared.idle.take().unwrap(),
+                Some(KeyDecision::UpdatePreedit(String::new())),
+                CompositionUpdate {
+                    consumed: true,
+                    full_width: true,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(
+                shared.settings.get(),
+                InputSettings {
+                    full_width: true,
+                    ..Default::default()
+                }
+            );
+            let keys: ITfKeyEventSink = sink.cast().unwrap();
+            unsafe { keys.OnSetFocus(false) }.unwrap();
+            assert_eq!(shared.settings.get(), InputSettings::default());
+            assert!(shared.idle.borrow().is_none());
+            server.join().unwrap();
+        });
+    }
+
+    #[test]
+    fn idle_shift_resets_once_before_the_next_chinese_key() {
+        let name = unique_pipe_name("ShiftReset");
+        let ready = AtomicBool::new(false);
+        let seen = Mutex::new(Vec::new());
+        let replies = [
+            br#"{"op":"update","v":1,"id":1,"preedit":"","candidates":[],"commit":null,"consumed":false}"#.as_slice(),
+            br#"{"op":"update","v":1,"id":2,"preedit":"","candidates":[],"commit":"\u201c","consumed":true}"#,
+            br#"{"op":"update","v":1,"id":3,"preedit":"","candidates":[],"commit":"\u201d","consumed":true}"#,
+        ].map(|json| crate::protocol::encode_frame(json).unwrap());
+        thread::scope(|scope| {
+            let server = scope.spawn(|| stub_script(&name, &ready, &seen, &replies));
+            wait_ready(&server, &ready);
+            let shared = Shared::default();
+            let mut connection = Connection::new(&name);
+            connection.activate_session();
+            shared.idle.replace(Some(connection));
+            assert!(shared.toggle_language());
+            assert_eq!(*shared.language.borrow(), Language::English);
+            assert!(shared.toggle_language());
+            assert_eq!(*shared.language.borrow(), Language::Chinese);
+            let mut connection = shared.idle.take().unwrap();
+            let quote = map_virtual_key(VK_OEM_7.0.into(), true, false, false);
+            for (ctrl, alt) in [(true, false), (false, true)] {
+                assert_eq!(
+                    connection.handle_key(KeyRequest { ctrl, alt, ..quote }),
+                    KeyDecision::ReturnToHost
+                );
+            }
+            for mark in ["\u{201c}", "\u{201d}"] {
+                assert_eq!(
+                    connection.handle_key(quote),
+                    KeyDecision::CommitAndEnd(mark.into())
+                );
+            }
+            connection.end_session();
+            server.join().unwrap();
+        });
+        let requests = String::from_utf8(seen.into_inner().unwrap()).unwrap();
+        assert_eq!(requests.matches("\"op\":\"reset\"").count(), 1);
+        assert_eq!(requests.matches("\"op\":\"key\"").count(), 2);
+        assert!(
+            requests.find("\"op\":\"reset\"").unwrap() < requests.find("\"op\":\"key\"").unwrap()
+        );
     }
 
     #[test]
@@ -1173,6 +1647,62 @@ mod tests {
     }
 
     #[test]
+    fn context_action_requires_a_live_row_and_cannot_commit_a_reply() {
+        let name = unique_pipe_name("Menu");
+        let ready = AtomicBool::new(false);
+        let seen = Mutex::new(Vec::new());
+        let replies=[
+            r#"{"op":"update","v":1,"id":1,"preedit":"s","candidates":[{"text":"時","can_pin":true}],"commit":null,"consumed":true}"#,
+            r#"{"op":"update","v":1,"id":2,"preedit":"s","candidates":[{"text":"時","pinned":true}],"commit":null,"consumed":true}"#,
+            r#"{"op":"update","v":1,"id":3,"preedit":"","candidates":[],"commit":"unexpected","consumed":true}"#,
+        ].map(|json|crate::protocol::encode_frame(json.as_bytes()).unwrap());
+        thread::scope(|scope| {
+            let server = scope.spawn(|| stub_script(&name, &ready, &seen, &replies));
+            wait_ready(&server, &ready);
+            let mut connection = Connection::new(&name);
+            connection.activate_session();
+            let key = |kind| KeyRequest {
+                kind,
+                shift: false,
+                ctrl: false,
+                alt: false,
+            };
+            assert_eq!(
+                connection.handle_key(key(KeyKind::Char('s'))),
+                KeyDecision::UpdatePreedit("s".into())
+            );
+            for request in [
+                key(KeyKind::Pin(0)),
+                key(KeyKind::Pin(2)),
+                key(KeyKind::Unpin(1)),
+                key(KeyKind::Forget(1)),
+                KeyRequest {
+                    ctrl: true,
+                    ..key(KeyKind::Pin(1))
+                },
+                KeyRequest {
+                    alt: true,
+                    ..key(KeyKind::Pin(1))
+                },
+                key(KeyKind::Pin(1)),
+            ] {
+                assert_eq!(connection.handle_key(request), KeyDecision::ReturnToHost);
+                assert!(connection.session_open());
+            }
+            assert_eq!(
+                connection.handle_key(key(KeyKind::Unpin(1))),
+                KeyDecision::ReturnToHost
+            );
+            assert!(!connection.session_open());
+            server.join().unwrap();
+        });
+        let bytes = seen.lock().unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert_eq!(text.matches("\"kind\":\"pin\"").count(), 1);
+        assert_eq!(text.matches("\"kind\":\"unpin\"").count(), 1);
+    }
+
+    #[test]
     fn key_is_sent_and_interpreted_without_a_popup() {
         let name = unique_pipe_name("Key");
         let ready = AtomicBool::new(false);
@@ -1287,15 +1817,400 @@ mod tests {
         let space = map_virtual_key(u32::from(VK_SPACE.0), false, true, false);
         assert_eq!(space.kind, KeyKind::Space);
         assert!(space.ctrl);
-        assert!(!preview_eaten(
-            true,
-            false,
-            preview_kind(&space),
-            KeyModifiers {
-                ctrl: space.ctrl,
-                alt: space.alt,
+        assert_eq!(
+            InputSettings::default().predict(true, &space),
+            Prediction::Pass
+        );
+    }
+
+    #[test]
+    fn punctuation_and_keypad_preserve_raw_keys_and_modifiers() {
+        let key = |vk, shift| map_virtual_key(vk, shift, false, false);
+        for (n, shifted) in ")!@#$%^&*(".chars().enumerate() {
+            let top = 0x30 + n as u32;
+            assert_eq!(key(top, false).kind, KeyKind::Digit(n as u8));
+            assert_eq!(key(0x60 + n as u32, false).kind, KeyKind::Digit(n as u8));
+            assert_eq!(key(top, true).kind, KeyKind::Char(shifted));
+            assert!(key(top, true).shift);
+        }
+        for (vk, plain, shifted) in [
+            (0xba, ';', ':'),
+            (0xbb, '=', '+'),
+            (0xbc, ',', '<'),
+            (0xbd, '-', '_'),
+            (0xbe, '.', '>'),
+            (0xbf, '/', '?'),
+            (0xc0, '`', '~'),
+            (0xdb, '[', '{'),
+            (0xdc, '\\', '|'),
+            (0xdd, ']', '}'),
+            (0xde, '\'', '"'),
+            (0xe2, '\\', '|'),
+        ] {
+            assert_eq!(key(vk, false).kind, KeyKind::Char(plain));
+            assert_eq!(key(vk, true).kind, KeyKind::Char(shifted));
+            assert!(key(vk, true).shift);
+        }
+        for (vk, ch) in (0x6a..=0x6f).zip("*+,-./".chars()) {
+            assert_eq!(key(vk, false).kind, KeyKind::Char(ch));
+        }
+        assert_eq!(key(0x21, false).kind, KeyKind::PageUp);
+        assert_eq!(key(0x22, false).kind, KeyKind::PageDown);
+        assert_eq!(key(0x28, false).kind, KeyKind::Down);
+    }
+
+    #[test]
+    fn idle_and_composing_predictions_cover_printable_ascii() {
+        let plain = InputSettings::default();
+        let chinese = InputSettings {
+            chinese_punctuation: true,
+            ..plain
+        };
+        let wide = InputSettings {
+            full_width: true,
+            ..plain
+        };
+        let mut printable = std::collections::BTreeSet::new();
+        for vk in 0..=0xff {
+            for shift in [false, true] {
+                let key = map_virtual_key(vk, shift, false, false);
+                let ch = match key.kind {
+                    KeyKind::Char(ch) => ch,
+                    KeyKind::Space => ' ',
+                    KeyKind::Digit(n) => char::from(b'0' + n),
+                    _ => continue,
+                };
+                printable.insert(ch);
+                assert_eq!(wide.predict(false, &key), Prediction::Eat, "{key:?}");
+                assert!(!wide.active_after(false, key.kind));
+                let unconfigured = if ch.is_ascii_lowercase() {
+                    Prediction::Eat
+                } else {
+                    Prediction::Pass
+                };
+                assert_eq!(plain.predict(false, &key), unconfigured, "{key:?}");
+                let expected = match ch {
+                    '.' | ':' => Prediction::CheckDigit,
+                    _ if ",?!;\"'()[]<>\\^_~$".contains(ch) => Prediction::Eat,
+                    _ => unconfigured,
+                };
+                assert_eq!(chinese.predict(false, &key), expected, "{key:?}");
+                if ch.is_ascii_punctuation() {
+                    assert_eq!(plain.predict(true, &key), Prediction::Eat);
+                    assert_eq!(chinese.predict(true, &key), Prediction::Eat);
+                    assert!(!chinese.active_after(false, key.kind));
+                    assert_eq!(chinese.active_after(true, key.kind), ";-=[]'".contains(ch));
+                }
+                for (ctrl, alt) in [(true, false), (false, true)] {
+                    let shortcut = KeyRequest { ctrl, alt, ..key };
+                    assert_eq!(wide.predict(false, &shortcut), Prediction::Pass);
+                    assert_eq!(chinese.predict(true, &shortcut), Prediction::Pass);
+                }
             }
-        ));
+        }
+        assert_eq!(printable, (' '..='~').collect());
+        for vk in [VK_LEFT, VK_RETURN, VK_DELETE, VK_BACK, VK_PRIOR] {
+            let key = map_virtual_key(vk.0.into(), true, false, false);
+            assert_eq!(wide.predict(true, &key), Prediction::Pass);
+        }
+    }
+
+    #[test]
+    fn pending_undo_does_not_wait_for_a_nonexistent_edit_before_switching_language() {
+        let shared = Shared::default();
+        shared.learned_at.set(Some(Instant::now()));
+        shared.pending.set(Some(KeyRequest {
+            kind: KeyKind::UndoLearning,
+            ctrl: false,
+            alt: false,
+            shift: false,
+        }));
+        assert!(shared.toggle_language());
+        assert_eq!(*shared.language.borrow(), Language::English);
+        assert_eq!(shared.learned_at.get(), None);
+        assert!(shared.toggle_language());
+        assert_eq!(*shared.language.borrow(), Language::Chinese);
+        assert!(shared.queue.borrow().is_empty());
+    }
+
+    #[test]
+    fn idle_backspace_observes_learning_once_and_always_belongs_to_the_host() {
+        let shared = Shared::default();
+        let back = map_virtual_key(0x08, false, false, false);
+        for key in [
+            back,
+            KeyRequest { ctrl: true, ..back },
+            KeyRequest { alt: true, ..back },
+            KeyRequest {
+                shift: true,
+                ..back
+            },
+            KeyRequest {
+                kind: KeyKind::Left,
+                ..back
+            },
+        ] {
+            shared.learned_at.set(Some(Instant::now()));
+            assert_eq!(shared.take_learning_signal(&key, false), key == back);
+            assert!(!shared.take_learning_signal(&back, false));
+            assert_eq!(shared.settings.get().predict(false, &key), Prediction::Pass);
+        }
+        shared.learned_at.set(Some(Instant::now()));
+        assert!(!shared.take_learning_signal(&back, true));
+        shared
+            .learned_at
+            .set(Some(Instant::now() - Duration::from_secs(4)));
+        assert!(!shared.take_learning_signal(&back, false));
+        shared.learned_at.set(Some(Instant::now()));
+        shared.reset();
+        assert!(!shared.take_learning_signal(&back, false));
+    }
+
+    #[test]
+    fn v_operators_keep_in_flight_numeric_keys_active() {
+        for code in ["v(12+3)*4/2", "v2026-12-31", "v123.45", "v12:20"] {
+            let shared = Shared::default();
+            shared
+                .pending
+                .set(Some(map_virtual_key(0x56, false, false, false)));
+            for ch in code[1..].chars() {
+                let key = KeyRequest {
+                    kind: ch
+                        .to_digit(10)
+                        .map_or(KeyKind::Char(ch), |n| KeyKind::Digit(n as u8)),
+                    shift: matches!(ch, ':' | '+' | '(' | ')' | '*'),
+                    ctrl: false,
+                    alt: false,
+                };
+                assert!(shared.enqueue(key));
+                assert!(shared.active.get(), "{code} {ch}");
+            }
+        }
+    }
+
+    #[test]
+    fn shifted_letters_only_extend_a_composition_and_addresses_survive_queued_keys() {
+        let settings = InputSettings::default();
+        let key = map_virtual_key(0x43, true, false, false);
+        assert_eq!(settings.predict(false, &key), Prediction::Pass);
+        assert_eq!(settings.predict(true, &key), Prediction::Eat);
+        for (ctrl, alt) in [(true, false), (false, true)] {
+            assert_eq!(
+                settings.predict(true, &KeyRequest { ctrl, alt, ..key }),
+                Prediction::Pass
+            );
+        }
+        for code in [
+            "https://example.org/a?b=1",
+            "www.3.org",
+            "a@b.cn",
+            "xiaoCase",
+            "iPhone",
+        ] {
+            let shared = Shared::default();
+            let mut keys = code.chars().map(|ch| KeyRequest {
+                kind: ch
+                    .to_digit(10)
+                    .map_or(KeyKind::Char(ch), |n| KeyKind::Digit(n as u8)),
+                shift: ch.is_ascii_uppercase() || matches!(ch, ':' | '?' | '@'),
+                ctrl: false,
+                alt: false,
+            });
+            shared.pending.set(keys.next());
+            shared.active.set(true);
+            for key in keys {
+                assert_eq!(
+                    settings.predict(shared.active.get(), &key),
+                    Prediction::Eat,
+                    "{code} {key:?}"
+                );
+                assert!(shared.enqueue(key));
+                assert!(shared.active.get(), "{code} {key:?}");
+            }
+            assert!(shared.enqueue(map_virtual_key(0x0d, false, false, false)));
+            assert!(!shared.active.get());
+        }
+    }
+
+    #[test]
+    fn physical_paging_is_opt_in_per_group_and_only_during_composition() {
+        for bits in 0..4 {
+            let pages = bits & 1 != 0;
+            let tab = bits & 2 != 0;
+            let settings = InputSettings {
+                page_pgup_pgdn: pages,
+                page_tab: tab,
+                ..Default::default()
+            };
+            for (vk, kind, shift, enabled) in [
+                (VK_PRIOR, KeyKind::PageUp, false, pages),
+                (VK_NEXT, KeyKind::PageDown, false, pages),
+                (VK_PRIOR, KeyKind::PageUp, true, false),
+                (VK_NEXT, KeyKind::PageDown, true, false),
+                (VK_TAB, KeyKind::Tab, false, tab),
+                (VK_TAB, KeyKind::Tab, true, tab),
+            ] {
+                let key = map_virtual_key(vk.0.into(), shift, false, false);
+                assert_eq!((key.kind, key.shift), (kind, shift));
+                assert_eq!(settings.predict(false, &key), Prediction::Pass);
+                assert_eq!(
+                    settings.predict(true, &key),
+                    if enabled {
+                        Prediction::Eat
+                    } else {
+                        Prediction::Pass
+                    }
+                );
+                for (ctrl, alt) in [(true, false), (false, true)] {
+                    let shortcut = map_virtual_key(vk.0.into(), shift, ctrl, alt);
+                    assert_eq!(settings.predict(true, &shortcut), Prediction::Pass);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn punctuation_bindings_keep_raw_characters_and_predict_the_next_digit() {
+        let defaults = InputSettings::default();
+        let plain = InputSettings {
+            page_minus_equal: false,
+            bracket_select: false,
+            ..defaults
+        };
+        let alternate = InputSettings {
+            page_pgup_pgdn: false,
+            page_comma_period: true,
+            page_brackets: true,
+            second_third_semicolon_quote: true,
+            ..plain
+        };
+        let digit = map_virtual_key(0x31, false, false, false);
+        for (settings, editing) in [(defaults, "-=[];'"), (plain, ";'"), (alternate, ",.[];'")] {
+            let shared = Shared::default();
+            shared.settings.set(settings);
+            for (vk, ch) in [
+                (VK_OEM_MINUS, '-'),
+                (VK_OEM_PLUS, '='),
+                (VK_OEM_COMMA, ','),
+                (VK_OEM_PERIOD, '.'),
+                (VK_OEM_4, '['),
+                (VK_OEM_6, ']'),
+                (VK_OEM_1, ';'),
+                (VK_OEM_7, '\''),
+            ] {
+                let key = map_virtual_key(vk.0.into(), false, false, false);
+                assert_eq!(key.kind, KeyKind::Char(ch));
+                assert_eq!(settings.predict(false, &key), Prediction::Pass);
+                assert_eq!(settings.predict(true, &key), Prediction::Eat);
+                shared.pending.set(Some(key));
+                shared.reconcile_activity("shi");
+                assert_eq!(
+                    settings.predict(shared.active.get(), &digit) == Prediction::Eat,
+                    editing.contains(ch),
+                    "{settings:?} {ch}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn page_keys_do_not_change_a_pending_address_prefix() {
+        let shared = Shared::default();
+        shared.visible.replace("www".into());
+        let key = |vk: VIRTUAL_KEY| map_virtual_key(vk.0.into(), false, false, false);
+        shared.pending.set(Some(key(VK_OEM_MINUS)));
+        assert!(shared.enqueue(key(VK_OEM_PERIOD)));
+        assert_eq!(
+            shared
+                .settings
+                .get()
+                .predict(shared.active.get(), &key(VK_NUMPAD9)),
+            Prediction::Eat
+        );
+        shared.settings.set(InputSettings {
+            page_comma_period: true,
+            page_minus_equal: false,
+            bracket_select: false,
+            second_third_semicolon_quote: true,
+            ..Default::default()
+        });
+        shared.visible.replace("https://example.org/".into());
+        for vk in [
+            VK_OEM_4,
+            VK_OEM_6,
+            VK_OEM_PLUS,
+            VK_OEM_MINUS,
+            VK_OEM_1,
+            VK_OEM_7,
+        ] {
+            assert!(shared.enqueue(key(vk)));
+            assert!(shared.active.get());
+        }
+    }
+
+    #[test]
+    fn in_flight_punctuation_does_not_start_a_phantom_composition() {
+        let shared = Shared::default();
+        shared.settings.set(InputSettings {
+            chinese_punctuation: true,
+            ..Default::default()
+        });
+        let key = |vk| map_virtual_key(vk, false, false, false);
+        shared.pending.set(Some(key(0x4e)));
+        assert!(shared.enqueue(key(0x49)));
+        assert!(shared.active.get());
+        assert!(shared.enqueue(key(0xba)));
+        assert!(shared.active.get());
+        assert!(shared.enqueue(key(0xbe)));
+        shared.reconcile_activity("n");
+        assert!(!shared.active.get());
+        let digit = key(0x33);
+        assert_eq!(
+            shared.settings.get().predict(shared.active.get(), &digit),
+            Prediction::Pass
+        );
+        assert!(shared.toggle_language());
+        assert!(shared.finishing());
+        assert!(shared.defer_literal("x"));
+        assert_eq!(
+            shared.queue.borrow().back().unwrap().kind,
+            KeyKind::Char('.')
+        );
+        assert_eq!(shared.after_commit(), None);
+        shared.queue.borrow_mut().clear();
+        shared.pending.set(None);
+        assert_eq!(shared.after_commit().as_deref(), Some("x"));
+    }
+
+    #[test]
+    fn shift_with_a_held_key_is_not_a_language_toggle() {
+        let mut state = [0; 256];
+        state[VK_SHIFT.0 as usize] = 0x80;
+        state[VK_LSHIFT.0 as usize] = 0x80;
+        state[VK_CAPITAL.0 as usize] = 1;
+        assert!(shift_alone(&state));
+        for vk in [0x31, 0x41, 0xba, 0xde, 0x11, 0x12, 0x5b, 0x5c, 0xa1] {
+            state[vk] = 0x80;
+            assert!(!shift_alone(&state));
+            state[vk] = 0;
+        }
+    }
+
+    #[test]
+    fn commit_cursor_stays_within_the_inserted_utf16_text() {
+        let pair = utf16("\u{ff08}\u{ff09}");
+        assert_eq!(commit_prefix(&pair, 1), Some(&[0xff08][..]));
+        let text = utf16("\u{4f60}\u{20000}()");
+        assert_eq!(commit_prefix(&text, 1), Some(&text[..4]));
+        assert_eq!(commit_prefix(&text, 2), Some(&text[..3]));
+        assert_eq!(commit_prefix(&text, 3), None); // between surrogate halves
+        assert_eq!(commit_prefix(&text, 4), Some(&text[..1]));
+        assert_eq!(commit_prefix(&text, 5), Some(&[][..]));
+        for back in [0, 6, usize::MAX] {
+            assert_eq!(commit_prefix(&text, back), None);
+        }
+        assert_eq!(commit_prefix(&[], 0), None);
+        assert_eq!(commit_prefix(&[], 1), None);
     }
 
     fn unique_pipe_name(label: &str) -> String {

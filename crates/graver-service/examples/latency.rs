@@ -24,6 +24,36 @@ fn report(label: &str, mut samples: Vec<Duration>) {
     );
 }
 
+fn replay(session: &mut Session, code: &str, target: &str, samples: &mut Vec<Duration>) {
+    for (index, kind) in code
+        .chars()
+        .map(KeyKind::Char)
+        .chain([KeyKind::Space])
+        .enumerate()
+    {
+        let now = Instant::now();
+        let update = session
+            .key(KeyRequest {
+                kind,
+                shift: false,
+                ctrl: false,
+                alt: false,
+            })
+            .unwrap();
+        let elapsed = now.elapsed();
+        assert!(update.consumed, "{code} at {index}");
+        if kind == KeyKind::Space {
+            assert_eq!(update.commit.as_deref(), Some(target));
+            assert!(update.preedit.is_empty());
+        } else {
+            assert!(update.commit.is_none());
+            assert_eq!(update.preedit, &code[..=index]);
+            assert_eq!(update.cursor, index + 1);
+            samples.push(elapsed);
+        }
+    }
+}
+
 fn main() {
     let id = std::process::id();
     let exe = std::env::current_exe()
@@ -55,7 +85,6 @@ fn main() {
     let mut ping = Vec::new();
     let mut keys = Vec::new();
     let mut long = Vec::new();
-    let mut first = true;
     for _ in 0..100 {
         let now = Instant::now();
         session.ping().unwrap();
@@ -65,33 +94,30 @@ fn main() {
             ("shi", "是"),
             ("jintiantianqihenhao", "今天天气很好"),
         ] {
-            for kind in code.chars().map(KeyKind::Char).chain([KeyKind::Space]) {
-                let now = Instant::now();
-                let update = session
-                    .key(KeyRequest {
-                        kind,
-                        shift: false,
-                        ctrl: false,
-                        alt: false,
-                    })
-                    .unwrap();
-                let elapsed = now.elapsed();
-                if first {
-                    println!("first key: {elapsed:?}");
-                    first = false;
-                }
-                assert!(update.consumed);
-                if kind == KeyKind::Space {
-                    assert_eq!(update.commit.as_deref(), Some(target));
-                } else if code.len() > 10 {
-                    long.push(elapsed);
-                } else {
-                    keys.push(elapsed);
-                }
-            }
+            let samples = if code.len() > 10 {
+                &mut long
+            } else {
+                &mut keys
+            };
+            replay(&mut session, code, target, samples);
         }
     }
+    println!("first key: {:?}", keys[0]);
     report("ping", ping);
     report("short", keys);
     report("sentence", long);
+
+    // Only after the original reports, warm up the new input once and
+    // collect its 50 full compositions in a separate sample population.
+    let code = "jintiantianqihenhaonihao".repeat(5);
+    let target = "今天天气很好你好".repeat(5);
+    assert_eq!(code.len(), 120);
+    let mut extended = Vec::with_capacity(50 * code.len());
+    replay(&mut session, &code, &target, &mut extended);
+    extended.clear();
+    for _ in 0..50 {
+        replay(&mut session, &code, &target, &mut extended);
+    }
+    assert_eq!(extended.len(), 6000);
+    report("sentence120", extended);
 }

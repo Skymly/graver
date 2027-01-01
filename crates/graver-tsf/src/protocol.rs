@@ -23,6 +23,7 @@ pub enum ProtocolError {
 pub enum KeyKind {
     Char(char),
     Backspace,
+    UndoLearning,
     Escape,
     Space,
     Enter,
@@ -32,9 +33,29 @@ pub enum KeyKind {
     Down,
     PageUp,
     PageDown,
+    PanelPageUp,
+    PanelPageDown,
+    Tab,
     Delete,
     Digit(u8),
+    Choose(u8),
+    Pin(u8),
+    Unpin(u8),
+    Forget(u8),
     Other,
+}
+
+impl KeyKind {
+    pub(super) fn menu_action(self) -> bool {
+        matches!(self, Self::Pin(_) | Self::Unpin(_) | Self::Forget(_))
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CandidateActions {
+    pub can_pin: bool,
+    pub pinned: bool,
+    pub learned: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,19 +75,98 @@ pub enum ClientRequest {
     Key { id: u64, key: KeyRequest },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompositionUpdate {
     pub id: u64,
     pub preedit: String,
     pub commit: Option<String>,
+    pub commit_cursor_back: usize,
     pub consumed: bool,
     pub candidates: Vec<String>,
+    pub actions: Vec<CandidateActions>,
     pub comments: Vec<String>,
     pub selected: usize,
     pub page: usize,
     pub pages: usize,
     pub cursor: usize,
     pub vertical: bool,
+    pub chinese_punctuation: bool,
+    pub full_width: bool,
+    pub auto_pair_punctuation: bool,
+    pub page_pgup_pgdn: bool,
+    pub page_minus_equal: bool,
+    pub page_comma_period: bool,
+    pub page_brackets: bool,
+    pub page_tab: bool,
+    pub bracket_select: bool,
+    pub second_third_semicolon_quote: bool,
+    pub shuangpin: bool,
+    pub shuangpin_scheme: &'static str,
+    pub traditional: bool,
+    pub can_undo_learning: bool,
+    pub v_mode: bool,
+    pub number_select: bool,
+}
+
+impl CompositionUpdate {
+    pub(super) fn permits(&self, kind: KeyKind) -> bool {
+        let (KeyKind::Pin(n) | KeyKind::Unpin(n) | KeyKind::Forget(n)) = kind else {
+            return false;
+        };
+        if n == 0
+            || self.preedit.is_empty()
+            || self.v_mode
+            || self.actions.len() != self.candidates.len()
+        {
+            return false;
+        }
+        let Some(row) = self.actions.get(usize::from(n - 1)) else {
+            return false;
+        };
+        match kind {
+            KeyKind::Pin(_) => row.can_pin,
+            KeyKind::Unpin(_) => row.pinned,
+            KeyKind::Forget(_) => row.learned,
+            _ => false,
+        }
+    }
+}
+
+impl Default for CompositionUpdate {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            preedit: String::new(),
+            commit: None,
+            commit_cursor_back: 0,
+            consumed: false,
+            candidates: Vec::new(),
+            actions: Vec::new(),
+            comments: Vec::new(),
+            selected: 0,
+            page: 0,
+            pages: 0,
+            cursor: 0,
+            vertical: false,
+            chinese_punctuation: false,
+            full_width: false,
+            auto_pair_punctuation: false,
+            // Preserve the original v1 key map when a peer omits these flags.
+            page_pgup_pgdn: true,
+            page_minus_equal: true,
+            page_comma_period: false,
+            page_brackets: false,
+            page_tab: false,
+            bracket_select: true,
+            second_third_semicolon_quote: false,
+            shuangpin: false,
+            shuangpin_scheme: "xiaohe",
+            traditional: false,
+            can_undo_learning: false,
+            v_mode: false,
+            number_select: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -128,10 +228,27 @@ pub fn parse_response(payload: &[u8]) -> Result<ClientResponse, ProtocolError> {
                 .iter()
                 .map(|item| {
                     let text = item.field("text")?.as_str()?;
-                    if text.is_empty() || text.len() > 1024 || text.chars().any(char::is_control) {
+                    if text.is_empty()
+                        || text.encode_utf16().count() > 512
+                        || text.chars().any(char::is_control)
+                    {
                         return Err(ProtocolError::Invalid);
                     }
                     Ok(text.to_owned())
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let actions = items
+                .iter()
+                .map(|item| {
+                    let flags = CandidateActions {
+                        can_pin: item.bool_or("can_pin", false)?,
+                        pinned: item.bool_or("pinned", false)?,
+                        learned: item.bool_or("learned", false)?,
+                    };
+                    if flags.can_pin && flags.pinned {
+                        return Err(ProtocolError::Invalid);
+                    }
+                    Ok(flags)
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             let comments = items
@@ -167,25 +284,96 @@ pub fn parse_response(payload: &[u8]) -> Result<ClientResponse, ProtocolError> {
                 Json::Null => None,
                 other => Some(other.as_str()?.to_owned()),
             };
+            let consumed = value.field("consumed")?.as_bool()?;
+            let can_undo_learning = value.bool_or("can_undo_learning", false)?;
+            if can_undo_learning && (!consumed || commit.as_deref().is_none_or(str::is_empty)) {
+                return Err(ProtocolError::Invalid);
+            }
+            let commit_cursor_back = value.number_or("commit_cursor_back", 0)?;
             if preedit.chars().any(char::is_control)
                 || commit.as_deref().is_some_and(|s| {
-                    !preedit.is_empty() || s.len() > 2048 || s.chars().any(char::is_control)
+                    !preedit.is_empty()
+                        || s.encode_utf16().count() > 512
+                        || s.chars().any(char::is_control)
                 })
             {
                 return Err(ProtocolError::Invalid);
             }
+            if commit_cursor_back != 0 {
+                let text = commit.as_deref().ok_or(ProtocolError::Invalid)?;
+                let len = text.encode_utf16().count();
+                if !consumed
+                    || commit_cursor_back > len
+                    || text
+                        .encode_utf16()
+                        .nth(len - commit_cursor_back)
+                        .is_some_and(|unit| (0xdc00..=0xdfff).contains(&unit))
+                {
+                    return Err(ProtocolError::Invalid);
+                }
+            }
+            let defaults = CompositionUpdate::default();
+            let page_brackets = value.bool_or("page_brackets", defaults.page_brackets)?;
+            let bracket_select = value.bool_or("bracket_select", defaults.bracket_select)?;
+            if page_brackets && bracket_select {
+                return Err(ProtocolError::Invalid);
+            }
+            let shuangpin = match value
+                .field("input_mode")
+                .map_or(Ok("full_pinyin"), Json::as_str)?
+            {
+                "full_pinyin" => false,
+                "shuangpin" => true,
+                _ => return Err(ProtocolError::Invalid),
+            };
+            let scheme = value
+                .field("shuangpin_scheme")
+                .map_or(Ok("xiaohe"), Json::as_str)?;
+            let shuangpin_scheme = ["xiaohe", "ms2003", "ziranma", "sougou", "abc", "custom"]
+                .into_iter()
+                .find(|name| *name == scheme)
+                .ok_or(ProtocolError::Invalid)?;
+            let v_mode = value.bool_or("v_mode", false)?;
+            let number_select = value.bool_or("number_select", false)?;
+            if (v_mode && (shuangpin || !preedit.starts_with('v')))
+                || (number_select && (!v_mode || candidates.is_empty()))
+            {
+                return Err(ProtocolError::Invalid);
+            }
             Ok(ClientResponse::Update(CompositionUpdate {
+                v_mode,
+                number_select,
+                shuangpin,
+                shuangpin_scheme,
+                traditional: value.bool_or("traditional", false)?,
+                can_undo_learning,
                 id,
                 preedit,
                 cursor,
-                vertical: value.field("vertical").map_or(Ok(false), Json::as_bool)?,
+                vertical: value.bool_or("vertical", false)?,
+                chinese_punctuation: value.bool_or("chinese_punctuation", false)?,
+                full_width: value.bool_or("full_width", false)?,
+                auto_pair_punctuation: value.bool_or("auto_pair_punctuation", false)?,
+                page_pgup_pgdn: value.bool_or("page_pgup_pgdn", defaults.page_pgup_pgdn)?,
+                page_minus_equal: value.bool_or("page_minus_equal", defaults.page_minus_equal)?,
+                page_comma_period: value
+                    .bool_or("page_comma_period", defaults.page_comma_period)?,
+                page_brackets,
+                page_tab: value.bool_or("page_tab", defaults.page_tab)?,
+                bracket_select,
+                second_third_semicolon_quote: value.bool_or(
+                    "second_third_semicolon_quote",
+                    defaults.second_third_semicolon_quote,
+                )?,
                 selected,
                 page,
                 pages,
                 candidates,
+                actions,
                 comments,
                 commit,
-                consumed: value.field("consumed")?.as_bool()?,
+                commit_cursor_back,
+                consumed,
             }))
         }
         _ => Err(ProtocolError::Invalid),
@@ -200,6 +388,7 @@ fn encode_key_json(id: u64, key: &KeyRequest) -> String {
             push_json_string(&mut out, &ch.to_string());
         }
         KeyKind::Backspace => out.push_str(r#""backspace""#),
+        KeyKind::UndoLearning => out.push_str(r#""undo_learning""#),
         KeyKind::Escape => out.push_str(r#""escape""#),
         KeyKind::Space => out.push_str(r#""space""#),
         KeyKind::Enter => out.push_str(r#""enter""#),
@@ -209,9 +398,24 @@ fn encode_key_json(id: u64, key: &KeyRequest) -> String {
         KeyKind::Down => out.push_str(r#""down""#),
         KeyKind::PageUp => out.push_str(r#""page_up""#),
         KeyKind::PageDown => out.push_str(r#""page_down""#),
+        KeyKind::PanelPageUp => out.push_str(r#""panel_page_up""#),
+        KeyKind::PanelPageDown => out.push_str(r#""panel_page_down""#),
+        KeyKind::Tab => out.push_str(r#""tab""#),
         KeyKind::Delete => out.push_str(r#""delete""#),
-        KeyKind::Digit(n) => {
-            out.push_str(r#""digit","n":"#);
+        KeyKind::Pin(n) | KeyKind::Unpin(n) | KeyKind::Forget(n) => {
+            let kind = match key.kind {
+                KeyKind::Pin(_) => "pin",
+                KeyKind::Unpin(_) => "unpin",
+                _ => "forget",
+            };
+            let _ = write!(out, r#""{kind}","n":{n}"#);
+        }
+        KeyKind::Digit(n) | KeyKind::Choose(n) => {
+            if matches!(key.kind, KeyKind::Choose(_)) {
+                out.push_str(r#""choose","n":"#);
+            } else {
+                out.push_str(r#""digit","n":"#);
+            }
             let _ = write!(out, "{n}");
         }
         KeyKind::Other => out.push_str(r#""other""#),
@@ -261,6 +465,10 @@ enum Json {
 }
 
 impl Json {
+    fn bool_or(&self, name: &str, default: bool) -> Result<bool, ProtocolError> {
+        self.field(name).map_or(Ok(default), Json::as_bool)
+    }
+
     fn number_or(&self, name: &str, default: usize) -> Result<usize, ProtocolError> {
         match self.field(name) {
             Ok(v) => usize::try_from(v.as_u64()?).map_err(|_| ProtocolError::Invalid),
@@ -548,6 +756,22 @@ mod tests {
             encode_request_json(&key(5, KeyKind::Space, true, false, false)),
             br#"{"op":"key","v":1,"id":5,"key":{"kind":"space","shift":true,"ctrl":false,"alt":false}}"#
         );
+        for (kind, name, shift) in [
+            (KeyKind::PageUp, "page_up", false),
+            (KeyKind::PageDown, "page_down", false),
+            (KeyKind::PanelPageUp, "panel_page_up", false),
+            (KeyKind::PanelPageDown, "panel_page_down", false),
+            (KeyKind::Tab, "tab", false),
+            (KeyKind::Tab, "tab", true),
+        ] {
+            let expected = format!(
+                r#"{{"op":"key","v":1,"id":6,"key":{{"kind":"{name}","shift":{shift},"ctrl":false,"alt":false}}}}"#
+            );
+            assert_eq!(
+                encode_request_json(&key(6, kind, shift, false, false)),
+                expected.as_bytes()
+            );
+        }
         assert_eq!(
             encode_request_json(&key(12, KeyKind::Digit(3), false, true, false)),
             br#"{"op":"key","v":1,"id":12,"key":{"kind":"digit","n":3,"shift":false,"ctrl":true,"alt":false}}"#
@@ -591,6 +815,13 @@ mod tests {
                 commit: None,
                 consumed: true,
                 cursor: 1,
+                page_pgup_pgdn: true,
+                page_minus_equal: true,
+                page_comma_period: false,
+                page_brackets: false,
+                page_tab: false,
+                bracket_select: true,
+                second_third_semicolon_quote: false,
                 ..Default::default()
             })
         );
@@ -605,6 +836,7 @@ mod tests {
                 commit: Some("ni".into()),
                 consumed: true,
                 candidates: vec!["ni".into()],
+                actions: vec![CandidateActions::default()],
                 comments: vec![String::new()],
                 pages: 1,
                 ..Default::default()
@@ -620,6 +852,188 @@ mod tests {
                 message: "unsupported protocol version 99".into(),
             }
         );
+    }
+
+    #[test]
+    fn menu_rows_require_typed_metadata_and_never_send_display_text() {
+        let frame = |extra: &str| {
+            format!(
+                r#"{{"op":"update","v":1,"id":1,"preedit":"shi","candidates":[{{"text":"時"{extra}}}],"commit":null,"consumed":true}}"#
+            )
+        };
+        let ClientResponse::Update(legacy) = parse_response(frame("").as_bytes()).unwrap() else {
+            panic!()
+        };
+        assert_eq!(legacy.actions, [CandidateActions::default()]);
+        for invalid in [r#", "learned":42"#, r#", "pinned":true,"can_pin":true"#] {
+            assert_eq!(
+                parse_response(frame(invalid).as_bytes()),
+                Err(ProtocolError::Invalid)
+            );
+        }
+        for (kind, tag) in [
+            (KeyKind::Pin(2), "pin"),
+            (KeyKind::Unpin(2), "unpin"),
+            (KeyKind::Forget(2), "forget"),
+        ] {
+            let encoded = encode_key_json(
+                4,
+                &KeyRequest {
+                    kind,
+                    shift: false,
+                    ctrl: false,
+                    alt: false,
+                },
+            );
+            assert!(encoded.contains(&format!(r#""kind":"{tag}","n":2"#)));
+            assert!(!encoded.contains('時'));
+        }
+    }
+
+    #[test]
+    fn v_mode_select_is_distinct_from_continuing_a_number() {
+        let key = KeyRequest {
+            kind: KeyKind::Choose(2),
+            shift: false,
+            ctrl: false,
+            alt: false,
+        };
+        assert!(encode_key_json(7, &key).contains(r#""kind":"choose","n":2"#));
+        let update = r#"{"op":"update","v":1,"id":5,"preedit":"v1","candidates":[{"text":"、"}],"v_mode":true,"number_select":true,"commit":null,"consumed":true}"#;
+        assert!(matches!(
+            parse_response(update.as_bytes()),
+            Ok(ClientResponse::Update(CompositionUpdate {
+                v_mode: true,
+                number_select: true,
+                ..
+            }))
+        ));
+        assert_eq!(
+            parse_response(
+                update
+                    .replace("\"v_mode\":true", "\"v_mode\":false")
+                    .as_bytes()
+            ),
+            Err(ProtocolError::Invalid)
+        );
+    }
+
+    #[test]
+    fn learning_undo_is_opt_in_for_committed_updates_only() {
+        let frame = |commit: &str| {
+            format!(
+                r#"{{"op":"update","v":1,"id":3,"preedit":"","candidates":[],"commit":{commit},"consumed":true,"traditional":true,"can_undo_learning":true}}"#
+            )
+        };
+        assert!(matches!(
+            parse_response(frame(r#""中國""#).as_bytes()),
+            Ok(ClientResponse::Update(CompositionUpdate {
+                traditional: true,
+                can_undo_learning: true,
+                ..
+            }))
+        ));
+        for commit in ["null", r#""""#] {
+            assert_eq!(
+                parse_response(frame(commit).as_bytes()),
+                Err(ProtocolError::Invalid)
+            );
+        }
+    }
+
+    #[test]
+    fn double_pinyin_modes_and_semicolon_are_lossless() {
+        let frame = |mode: &str, scheme: &str| {
+            format!(
+                r#"{{"op":"update","v":1,"id":1,"preedit":"bzj;","candidates":[{{"text":"北京"}}],"commit":null,"consumed":true,"input_mode":"{mode}","shuangpin_scheme":"{scheme}"}}"#
+            )
+        };
+        assert!(
+            matches!(parse_response(frame("shuangpin","ms2003").as_bytes()).unwrap(),
+            ClientResponse::Update(CompositionUpdate {shuangpin:true,shuangpin_scheme:"ms2003",preedit,..}) if preedit=="bzj;")
+        );
+        for (mode, scheme) in [("shuangpin", "bad"), ("illegal", "xiaohe")] {
+            assert_eq!(
+                parse_response(frame(mode, scheme).as_bytes()),
+                Err(ProtocolError::Invalid)
+            );
+        }
+    }
+
+    #[test]
+    fn key_bindings_reject_non_boolean_values() {
+        let ambiguous = br#"{"op":"update","v":1,"id":1,"preedit":"","candidates":[],"commit":null,"consumed":false,"page_brackets":true}"#;
+        assert_eq!(parse_response(ambiguous), Err(ProtocolError::Invalid));
+        for name in [
+            "page_pgup_pgdn",
+            "page_minus_equal",
+            "page_comma_period",
+            "page_brackets",
+            "page_tab",
+            "bracket_select",
+            "second_third_semicolon_quote",
+        ] {
+            let json = format!(
+                r#"{{"op":"update","v":1,"id":1,"preedit":"","candidates":[],"commit":null,"consumed":false,"{name}":1}}"#
+            );
+            assert_eq!(
+                parse_response(json.as_bytes()),
+                Err(ProtocolError::Invalid),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn protocol_limits_are_in_utf16_units_not_utf8_bytes() {
+        let preedit = "你".repeat(512);
+        let frame = |text: &str| {
+            format!(
+                r#"{{"op":"update","v":1,"id":2,"preedit":"{preedit}","candidates":[{{"text":"{text}"}}],"commit":null,"consumed":true}}"#
+            )
+        };
+        assert!(parse_response(frame(&preedit).as_bytes()).is_ok());
+        assert_eq!(
+            parse_response(frame(&"𠀀".repeat(257)).as_bytes()),
+            Err(ProtocolError::Invalid)
+        );
+        let commit = format!(
+            r#"{{"op":"update","v":1,"id":3,"preedit":"","candidates":[],"commit":"{preedit}x","consumed":true}}"#
+        );
+        assert_eq!(
+            parse_response(commit.as_bytes()),
+            Err(ProtocolError::Invalid)
+        );
+    }
+
+    #[test]
+    fn paired_commit_cannot_move_outside_its_own_utf16_text() {
+        let frame = |commit: &str, back: &str, consumed: bool| {
+            let json = format!(
+                r#"{{"op":"update","v":1,"id":2,"preedit":"","candidates":[],"commit":{commit},"consumed":{consumed},"chinese_punctuation":true,"auto_pair_punctuation":true,"commit_cursor_back":{back}}}"#
+            );
+            parse_response(json.as_bytes())
+        };
+        assert!(matches!(
+            frame(r#""（𠀀）""#, "1", true).unwrap(),
+            ClientResponse::Update(CompositionUpdate {
+                chinese_punctuation: true,
+                full_width: false,
+                auto_pair_punctuation: true,
+                commit_cursor_back: 1,
+                ..
+            })
+        ));
+        for (text, back, consumed) in [
+            ("null", "1", true),
+            (r#""()""#, "3", true),
+            (r#""（𠀀）""#, "2", true),
+            (r#""()""#, "1", false),
+            (r#""()""#, "4294967297", true),
+            (r#""()""#, "false", true),
+        ] {
+            assert_eq!(frame(text, back, consumed), Err(ProtocolError::Invalid));
+        }
     }
 
     #[test]

@@ -1,4 +1,4 @@
-use graver_engine::{Engine, Input, KeyEvent, KeyKind, Modifiers, PhraseBook, Update};
+use graver_engine::{Engine, Input, KeyEvent, KeyKind, Modifiers, PhraseBook, Punctuation, Update};
 use std::sync::Arc;
 
 fn press(engine: &mut Engine, kind: KeyKind) -> Update {
@@ -12,6 +12,22 @@ fn type_code(engine: &mut Engine, code: &str) -> Update {
     code.chars().fold(engine.handle(Input::Reset), |_, ch| {
         press(engine, KeyKind::Char(ch))
     })
+}
+
+fn expect_commit(engine: &mut Engine, kind: KeyKind, text: &str, back: usize) {
+    let result = press(engine, kind);
+    assert!(result.consumed, "{kind:?}");
+    assert_eq!(result.commit.as_deref(), Some(text), "{kind:?}");
+    assert_eq!(result.commit_cursor_back, back, "{kind:?}");
+    assert!(result.preedit.is_empty() && result.candidates.is_empty());
+    assert_eq!(result.cursor, 0);
+}
+
+fn expect_passthrough(engine: &mut Engine, kind: KeyKind) {
+    let result = press(engine, kind);
+    assert!(!result.consumed && result.commit.is_none(), "{kind:?}");
+    assert_eq!(result.commit_cursor_back, 0);
+    assert!(result.preedit.is_empty());
 }
 
 #[test]
@@ -191,7 +207,7 @@ fn single_character_page_keeps_the_rest_of_the_code() {
 #[test]
 fn brackets_extract_one_character_from_the_highlighted_word() {
     let mut e = Engine::pinyin();
-    assert!(!press(&mut e, KeyKind::Char('[')).consumed);
+    expect_commit(&mut e, KeyKind::Char('['), "【", 0);
     for (ch, expected) in [('[', "瘫"), (']', "痪")] {
         let update = type_code(&mut e, "tanhuan");
         assert_eq!(update.candidates[0].text, "瘫痪");
@@ -206,6 +222,284 @@ fn brackets_extract_one_character_from_the_highlighted_word() {
         press(&mut e, KeyKind::Char(']')).commit.as_deref(),
         Some("缓")
     );
+}
+
+#[test]
+fn idle_chinese_punctuation_only_maps_the_supported_symbols() {
+    let mut e = Engine::pinyin();
+    for (ch, mark) in [
+        (',', "，"),
+        ('.', "。"),
+        ('?', "？"),
+        ('!', "！"),
+        (':', "："),
+        (';', "；"),
+        ('"', "“"),
+        ('\'', "‘"),
+        ('\'', "’"),
+        ('"', "”"),
+        ('(', "（"),
+        (')', "）"),
+        ('[', "【"),
+        (']', "】"),
+        ('<', "《"),
+        ('>', "》"),
+        ('《', "《"),
+        ('》', "》"),
+        ('\\', "、"),
+        ('^', "……"),
+        ('_', "——"),
+        ('~', "～"),
+        ('$', "￥"),
+    ] {
+        expect_commit(&mut e, KeyKind::Char(ch), mark, 0);
+    }
+    for ch in "#%&*+-/=@`{|} A\t。".chars() {
+        expect_passthrough(&mut e, KeyKind::Char(ch));
+    }
+}
+
+#[test]
+fn quotes_survive_commits_and_unchanged_options_but_not_reset_or_mode_changes() {
+    let mut e = Engine::pinyin();
+    expect_commit(&mut e, KeyKind::Char('"'), "“", 0);
+    e.set_punctuation(Punctuation::default());
+    for ch in "nihao".chars() {
+        press(&mut e, KeyKind::Char(ch));
+    }
+    expect_commit(&mut e, KeyKind::Char('"'), "你好”", 0);
+    expect_commit(&mut e, KeyKind::Char('\''), "‘", 0);
+    for ch in "xi'an".chars() {
+        press(&mut e, KeyKind::Char(ch));
+    }
+    expect_commit(&mut e, KeyKind::Space, "西安", 0);
+    e.set_punctuation(Punctuation::default());
+    expect_commit(&mut e, KeyKind::Char('\''), "’", 0);
+
+    for reset in [true, false] {
+        expect_commit(&mut e, KeyKind::Char('"'), "“", 0);
+        expect_commit(&mut e, KeyKind::Char('\''), "‘", 0);
+        if reset {
+            e.handle(Input::Reset);
+        } else {
+            e.set_punctuation(Punctuation {
+                chinese_punctuation: false,
+                ..Punctuation::default()
+            });
+            e.set_punctuation(Punctuation::default());
+        }
+    }
+    expect_commit(&mut e, KeyKind::Char('"'), "“", 0);
+    expect_commit(&mut e, KeyKind::Char('\''), "‘", 0);
+}
+
+#[test]
+fn decimal_points_and_time_colons_require_an_immediately_preceding_idle_digit() {
+    let mut e = Engine::pinyin();
+    for (input, digit_keys) in [("3.14", true), ("12:30", false)] {
+        let mut text = String::new();
+        for ch in input.chars() {
+            e.set_punctuation(Punctuation::default());
+            if ch.is_ascii_digit() {
+                let kind = if digit_keys {
+                    KeyKind::Digit(ch as u8 - b'0')
+                } else {
+                    KeyKind::Char(ch)
+                };
+                expect_passthrough(&mut e, kind);
+                text.push(ch);
+            } else {
+                let mark = press(&mut e, KeyKind::Char(ch));
+                assert!(mark.consumed);
+                assert_eq!(mark.commit_cursor_back, 0);
+                text.push_str(&mark.commit.unwrap());
+            }
+        }
+        assert_eq!(text, input);
+    }
+
+    expect_commit(&mut e, KeyKind::Char('.'), ".", 0);
+    expect_commit(&mut e, KeyKind::Char('.'), "。", 0);
+    for interrupt in [
+        KeyKind::Space,
+        KeyKind::Left,
+        KeyKind::Char('/'),
+        KeyKind::Digit(10),
+    ] {
+        expect_passthrough(&mut e, KeyKind::Digit(1));
+        expect_passthrough(&mut e, interrupt);
+        expect_commit(&mut e, KeyKind::Char(':'), "：", 0);
+    }
+    expect_passthrough(&mut e, KeyKind::Char('9'));
+    e.handle(Input::Reset);
+    expect_commit(&mut e, KeyKind::Char('.'), "。", 0);
+    expect_passthrough(&mut e, KeyKind::Digit(2));
+    for ch in "nihao".chars() {
+        press(&mut e, KeyKind::Char(ch));
+    }
+    expect_commit(&mut e, KeyKind::Digit(1), "你好", 0);
+    expect_commit(&mut e, KeyKind::Char('.'), "。", 0);
+}
+
+#[test]
+fn full_width_maps_all_printable_ascii_before_pinyin_or_chinese_punctuation() {
+    let mut e = Engine::pinyin();
+    e.set_punctuation(Punctuation {
+        full_width: true,
+        ..Punctuation::default()
+    });
+    expect_commit(&mut e, KeyKind::Space, "\u{3000}", 0);
+    expect_commit(&mut e, KeyKind::Char(' '), "\u{3000}", 0);
+    for (ch, full) in ('!'..='~').zip('\u{ff01}'..='\u{ff5e}') {
+        expect_commit(&mut e, KeyKind::Char(ch), &full.to_string(), 0);
+    }
+    for (n, full) in "０１２３４５６７８９".chars().enumerate() {
+        expect_commit(&mut e, KeyKind::Digit(n as u8), &full.to_string(), 0);
+    }
+    expect_commit(&mut e, KeyKind::Char('.'), "．", 0);
+    for kind in [
+        KeyKind::Digit(10),
+        KeyKind::Char('\t'),
+        KeyKind::Char('\x7f'),
+        KeyKind::Char('你'),
+    ] {
+        expect_passthrough(&mut e, kind);
+    }
+}
+
+#[test]
+fn only_auto_pairs_move_the_commit_cursor_back_one_utf16_unit() {
+    let mut e = Engine::pinyin();
+    e.set_punctuation(Punctuation {
+        auto_pair_punctuation: true,
+        ..Punctuation::default()
+    });
+    for (ch, pair) in [
+        ('(', "（）"),
+        ('[', "【】"),
+        ('<', "《》"),
+        ('《', "《》"),
+        ('"', "“”"),
+        ('\'', "‘’"),
+    ] {
+        expect_commit(&mut e, KeyKind::Char(ch), pair, 1);
+    }
+    for (ch, text) in [
+        (')', "）"),
+        (']', "】"),
+        ('>', "》"),
+        ('》', "》"),
+        ('^', "……"),
+        ('_', "——"),
+    ] {
+        expect_commit(&mut e, KeyKind::Char(ch), text, 0);
+    }
+    expect_passthrough(&mut e, KeyKind::Char('{'));
+    type_code(&mut e, "nihao");
+    expect_commit(&mut e, KeyKind::Char('('), "你好（）", 1);
+    e.set_phrases(Arc::new(PhraseBook::parse("a=1,\u{20000}").unwrap()));
+    type_code(&mut e, "a");
+    expect_commit(&mut e, KeyKind::Char('"'), "\u{20000}“”", 1);
+
+    e.set_punctuation(Punctuation {
+        chinese_punctuation: false,
+        full_width: true,
+        auto_pair_punctuation: true,
+    });
+    for (ch, pair) in [
+        ('(', "（）"),
+        ('[', "［］"),
+        ('{', "｛｝"),
+        ('<', "＜＞"),
+        ('《', "《》"),
+        ('"', "＂＂"),
+        ('\'', "＇＇"),
+    ] {
+        expect_commit(&mut e, KeyKind::Char(ch), pair, 1);
+    }
+    expect_commit(&mut e, KeyKind::Char(']'), "］", 0);
+}
+
+#[test]
+fn disabled_punctuation_passes_idle_keys_and_appends_literal_symbols_to_the_highlight() {
+    let mut e = Engine::pinyin();
+    e.set_punctuation(Punctuation {
+        chinese_punctuation: false,
+        full_width: false,
+        auto_pair_punctuation: true,
+    });
+    for ch in ('!'..='~').filter(char::is_ascii_punctuation) {
+        expect_passthrough(&mut e, KeyKind::Char(ch));
+        if !matches!(ch, ';' | '-' | '=' | '[' | ']' | '\'' | '@') {
+            type_code(&mut e, "nihao");
+            expect_commit(&mut e, KeyKind::Char(ch), &format!("你好{ch}"), 0);
+        }
+    }
+    expect_passthrough(&mut e, KeyKind::Char('《'));
+    expect_passthrough(&mut e, KeyKind::Digit(3));
+    expect_passthrough(&mut e, KeyKind::Char('.'));
+}
+
+#[test]
+fn punctuation_commits_the_highlight_and_keeps_unused_code_without_learning() {
+    let mut e = Engine::pinyin();
+    for (code, expected) in [("nihao", "你好。"), ("i", "i。")] {
+        type_code(&mut e, code);
+        expect_commit(&mut e, KeyKind::Char('.'), expected, 0);
+    }
+
+    for (key, expected, learned) in [
+        (KeyKind::Char('?'), "时？", None),
+        (KeyKind::Space, "时", Some("时")),
+    ] {
+        e.set_learning(Some(Arc::default()), false);
+        for ch in "shi;".chars() {
+            press(&mut e, KeyKind::Char(ch));
+        }
+        expect_commit(&mut e, key, expected, 0);
+        assert_eq!(e.take_selected_word().as_deref(), learned);
+    }
+
+    type_code(&mut e, "ni'hao'ma");
+    press(&mut e, KeyKind::Digit(0));
+    assert_eq!(press(&mut e, KeyKind::Digit(1)).preedit, "你hao'ma");
+    press(&mut e, KeyKind::Digit(0));
+    expect_commit(&mut e, KeyKind::Char('!'), "你好ma！", 0);
+}
+
+#[test]
+fn punctuation_keeps_the_confirmed_segment_after_deleting_the_last_letter() {
+    let mut e = Engine::pinyin();
+    type_code(&mut e, "ni'a");
+    press(&mut e, KeyKind::Digit(0));
+    assert_eq!(press(&mut e, KeyKind::Digit(1)).preedit, "你a");
+    press(&mut e, KeyKind::Left);
+    assert_eq!(press(&mut e, KeyKind::Delete).preedit, "你");
+    expect_commit(&mut e, KeyKind::Char('.'), "你。", 0);
+}
+
+#[test]
+fn raw_punctuation_shortcuts_still_navigate_and_edit_the_code() {
+    let mut e = Engine::pinyin();
+    let first = type_code(&mut e, "shi");
+    assert_eq!(press(&mut e, KeyKind::Char('-')), first);
+    let next = press(&mut e, KeyKind::Char('='));
+    assert_eq!(next.page, 1);
+    assert_eq!(press(&mut e, KeyKind::Char(';')).selected, 1);
+    assert_eq!(press(&mut e, KeyKind::Char('-')), first);
+    press(&mut e, KeyKind::Char('='));
+    press(&mut e, KeyKind::Char(';'));
+    expect_commit(
+        &mut e,
+        KeyKind::Char('!'),
+        &format!("{}！", next.candidates[1].text),
+        0,
+    );
+    assert_eq!(type_code(&mut e, "xi'an").preedit, "xi'an");
+    type_code(&mut e, "ni");
+    press(&mut e, KeyKind::Left);
+    press(&mut e, KeyKind::Left);
+    expect_commit(&mut e, KeyKind::Char('\''), "ni'", 0);
 }
 
 #[test]

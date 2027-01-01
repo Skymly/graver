@@ -22,7 +22,7 @@
 
 ## 建置
 
-需要 Rust 1.98 與 .NET 10。
+使用 Rust 1.98.1（兩個 MSVC 目標）、.NET 10 與 Python 3.12。完整檢查順序見 [AGENTS.md](AGENTS.md)。
 
 ```powershell
 cargo test --workspace
@@ -40,7 +40,9 @@ dotnet run --project Graver.UI
 
 每個管道連線有獨立的組字工作階段。TSF 選用 `start_pinyin`，舊用戶端保留 `latin-buffer`。按住 Ctrl 或 Alt 的按鍵會交還宿主處理。管道僅授權給目前使用者，並拒絕遠端用戶端。
 
-可設定每頁 3–9 項、橫排或直排、平翹舌模糊音、`gn` 糾錯及預設關閉的詞頻學習。自訂短語格式為 `編碼=位置,文字`。設定、短語、各自的備份及選用的詞頻以明文存放於 `%LOCALAPPDATA%\Graver`。還原預設設定不會刪除短語或詞頻。
+可選全拼、五套雙拼鍵位或自訂方案。設定包含每頁 3 至 9 項、橫排或直排、11 組模糊音、`gn` 修正、翻頁鍵、標點配對、全形字元及繁體輸出。離線測試包含 `xiaoCase`、網址和長句。全拼下輸入 `v(12+3)*4/2` 可得到 `30`。`v1` 至 `v9` 顯示符號組，移動選取位置或翻頁後可用數字選取。
+
+`%LOCALAPPDATA%\Graver` 儲存本機明文。短語使用 `編碼=位置,文字`，分類詞庫以 Tab 分隔全拼、詞語和選填的頻次。可調整置頂順序或刪除單筆學習紀錄。學習預設關閉。JSON 移轉套件會取代設定、短語、置頂和自訂雙拼，**匯入後關閉學習**，不含詞頻、分類詞庫或登入啟動項目。請妥善保管私人短語，詳見[資料格式與限制](docs/architecture/overview.md)。
 
 ## 開發套件
 
@@ -48,9 +50,10 @@ dotnet run --project Graver.UI
 rustup target add i686-pc-windows-msvc
 .\tools\package-dev.ps1
 dotnet fsi tools/settings-test.fsx
+.\tools\verify-package.ps1 -Archive .\target\Graver-dev-YYYYMMDD-HHMMSS.zip
 ```
 
-在 x64 Windows 上產生未簽署的 `target\Graver-dev-*.zip`，含執行階段、設定、服務、x64/x86 DLL 及[詞庫聲明](crates/graver-engine/data/NOTICE.txt)。解壓後開啟 `app\Graver.UI.exe` → 本机服务 → 启动并连接。登入啟動需自行開啟。另在測試機按[開發套件說明](tools/package-readme.md)以系統管理員權限註冊或取消註冊。尚無簽署的安裝程式或原地升級，也未完全對齊 QQ 拼音，見[功能矩陣](docs/product/feature-parity.md)。
+以實際 ZIP 檔名取代範例，保留同名暫存目錄。驗證程序會檢查 CRC、檔案內容、DLL 架構與 COM 匯出、[詞庫聲明](crates/graver-engine/data/NOTICE.txt)，再測試解壓後的服務，不註冊 DLL。套件未簽署，登入啟動、[安裝與移除](tools/package-readme.md)、實體鍵盤及滑鼠僅限在可還原的獨立 VM 中驗收，見[功能矩陣](docs/product/feature-parity.md)。
 
 ## 禁止事項
 

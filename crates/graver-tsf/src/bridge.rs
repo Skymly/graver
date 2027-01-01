@@ -26,6 +26,7 @@ pub(super) struct Connection {
     name: String,
     session: Option<Session>,
     update: CompositionUpdate,
+    reset_pending: bool,
 }
 
 impl Connection {
@@ -34,6 +35,7 @@ impl Connection {
             name: name.into(),
             session: None,
             update: CompositionUpdate::default(),
+            reset_pending: false,
         }
     }
 
@@ -52,16 +54,47 @@ impl Connection {
     pub fn end_session(&mut self) {
         self.session = None;
         self.update = CompositionUpdate::default();
+        self.reset_pending = false;
+    }
+
+    // A language switch can end a quote even with no composition range.
+    // Keep I/O off the apartment, and preserve ordering with the next key.
+    pub fn reset_before_next_key(&mut self) {
+        self.reset_pending = true;
     }
 
     pub fn handle_key(&mut self, key: KeyRequest) -> KeyDecision {
         if key.ctrl || key.alt {
             return KeyDecision::ReturnToHost;
         }
+        if key.kind.menu_action() && (key.shift || !self.update.permits(key.kind)) {
+            return KeyDecision::ReturnToHost;
+        }
         let Some(session) = self.session.as_mut() else {
             return KeyDecision::ReturnToHost;
         };
+        if std::mem::take(&mut self.reset_pending) && session.reset().is_err() {
+            self.end_session();
+            return KeyDecision::ReturnToHost;
+        }
         match session.key(key) {
+            Ok(update) if key.kind.menu_action() => {
+                // Context operations are deliberately incapable of editing the
+                // host even if the peer replies with an unexpected commit.
+                if update.consumed
+                    && update.commit.is_none()
+                    && update.preedit == self.update.preedit
+                    && update.cursor == self.update.cursor
+                {
+                    self.update = update;
+                } else {
+                    self.end_session();
+                }
+                KeyDecision::ReturnToHost
+            }
+            Err(crate::ClientError::Rejected(_)) if key.kind.menu_action() => {
+                KeyDecision::ReturnToHost
+            }
             Ok(update)
                 if !update.consumed
                     && !update.preedit.is_empty()
@@ -72,10 +105,10 @@ impl Connection {
             {
                 // The apartment will commit a literal for this already accepted key.
                 // Never send the next queued key against the old preedit.
-                if session.reset().is_err() {
-                    self.end_session();
+                match session.reset() {
+                    Ok(empty) => self.update = empty,
+                    Err(_) => self.end_session(),
                 }
-                self.update = CompositionUpdate::default();
                 KeyDecision::ReturnToHost
             }
             Ok(update) => {
@@ -157,10 +190,11 @@ unsafe extern "system" fn run(instance: PTP_CALLBACK_INSTANCE, context: *mut c_v
                 Some(connection.handle_key(key))
             } else {
                 connection.activate_session();
-                if let Some(session) = &mut connection.session
-                    && session.start_pinyin().is_err()
-                {
-                    connection.end_session();
+                if let Some(session) = &mut connection.session {
+                    match session.start_pinyin() {
+                        Ok(update) => connection.update = update,
+                        Err(_) => connection.end_session(),
+                    }
                 }
                 None
             })

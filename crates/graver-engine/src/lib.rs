@@ -6,17 +6,39 @@
 //! This crate must stay free of Win32 and UI dependencies so the out-of-process
 //! service can own the scaffold, and the in-process TSF DLL does not have to.
 
+#![forbid(unsafe_code)]
+
 use std::{collections::BTreeMap, sync::Arc};
 
+pub use dictionary::FuzzyPairs;
 pub use phrases::PhraseBook;
+pub use pinyin::KeyBindings;
+pub use punctuation::Punctuation;
+pub use shuangpin::ShuangpinScheme;
 
 mod dictionary;
 mod phrases;
 mod pinyin;
 pub mod pinyin_min;
+mod punctuation;
+pub mod shuangpin;
+pub mod traditional;
+pub mod v_mode;
 
 /// Counts for explicitly confirmed entries of the offline dictionary only.
 pub type Frequencies = BTreeMap<String, u32>;
+pub type PinnedWords = BTreeMap<String, Vec<String>>;
+pub type DictionaryWords = BTreeMap<String, Vec<String>>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MenuTarget<'a> {
+    pub code: &'a str,
+    pub word: &'a str,
+    pub pinned: bool,
+    pub learned: bool,
+}
+
+const MAX_PREEDIT_UTF16: usize = 512;
 
 /// Identifier of the scaffold schema used by [`Engine`]. It buffers characters
 /// and commits them. It is not [`pinyin_min`].
@@ -42,9 +64,13 @@ pub enum KeyKind {
     Down,
     PageUp,
     PageDown,
+    PanelPageUp,
+    PanelPageDown,
+    Tab,
     Delete,
     /// `1` through `9` select a candidate once a schema provides them.
     Digit(u8),
+    Choose(u8),
     Other,
 }
 
@@ -78,6 +104,8 @@ pub struct Update {
     pub cursor: usize,
     /// Text to insert into the focused application. Present only on the event that commits.
     pub commit: Option<String>,
+    /// UTF-16 units to move back from the end of the committed text, e.g. inside a pair.
+    pub commit_cursor_back: usize,
     /// `false` means the host should keep the key.
     pub consumed: bool,
 }
@@ -86,6 +114,7 @@ pub struct Update {
 pub struct Engine {
     preedit: String,
     pinyin: Option<pinyin::Pinyin>,
+    recent: Option<(String, u64, std::time::Instant)>,
 }
 
 impl Engine {
@@ -106,6 +135,41 @@ impl Engine {
         }
     }
 
+    pub fn set_fuzzy_pairs(&mut self, pairs: FuzzyPairs) {
+        if let Some(pinyin) = &mut self.pinyin {
+            pinyin.fuzzy = pairs;
+        }
+    }
+
+    pub fn set_key_bindings(&mut self, bindings: KeyBindings) {
+        if let Some(pinyin) = &mut self.pinyin {
+            pinyin.keys = bindings;
+        }
+    }
+
+    pub fn key_bindings(&self) -> Option<KeyBindings> {
+        self.pinyin.as_ref().map(|p| p.keys)
+    }
+
+    pub fn set_shuangpin(&mut self, scheme: Option<Arc<ShuangpinScheme>>) {
+        if let Some(pinyin) = &mut self.pinyin
+            && self.preedit.is_empty()
+        {
+            pinyin.scheme = scheme;
+        }
+    }
+
+    pub fn shuangpin(&self) -> Option<&ShuangpinScheme> {
+        self.pinyin.as_ref()?.scheme.as_deref()
+    }
+
+    /// Reapplying the same settings preserves quote and number context.
+    pub fn set_punctuation(&mut self, options: Punctuation) {
+        if let Some(pinyin) = &mut self.pinyin {
+            pinyin.punctuation.configure(options);
+        }
+    }
+
     /// Pin one immutable user dictionary for the duration of a composition.
     pub fn set_phrases(&mut self, phrases: Arc<PhraseBook>) {
         if self.preedit.is_empty()
@@ -117,6 +181,67 @@ impl Engine {
 
     pub fn preedit(&self) -> &str {
         &self.preedit
+    }
+
+    pub fn set_traditional(&mut self, enabled: bool) {
+        if let Some(pinyin) = &mut self.pinyin
+            && self.preedit.is_empty()
+        {
+            pinyin.traditional = enabled;
+        }
+    }
+
+    pub fn set_pinned(&mut self, pins: Arc<PinnedWords>) {
+        if let Some(pinyin) = &mut self.pinyin
+            && self.preedit.is_empty()
+        {
+            pinyin.pins = pins;
+        }
+    }
+
+    pub fn set_dictionaries(&mut self, words: Arc<DictionaryWords>) {
+        if let Some(pinyin) = &mut self.pinyin
+            && self.preedit.is_empty()
+        {
+            pinyin.dictionaries = words;
+        }
+    }
+
+    pub fn in_v_mode(&self) -> bool {
+        self.pinyin.as_ref().is_some_and(|p| p.v_mode())
+    }
+
+    pub fn number_select(&self) -> bool {
+        self.pinyin.as_ref().is_some_and(|p| p.number_select)
+    }
+
+    /// Resolve a one-based page row against the current unconverted reading.
+    pub fn menu_target(&self, row: u8) -> Option<MenuTarget<'_>> {
+        self.pinyin.as_ref()?.menu_target(row)
+    }
+
+    pub fn refresh_ranking(
+        &mut self,
+        pins: Arc<PinnedWords>,
+        counts: Arc<Frequencies>,
+    ) -> Option<Update> {
+        self.pinyin.as_mut()?.refresh_ranking(pins, counts)
+    }
+
+    /// The storage token distinguishes a word from a later re-learning after
+    /// a clear or deletion. Time is supplied by the session, never by IPC.
+    pub fn learned_at(&mut self, word: String, token: u64, now: std::time::Instant) {
+        self.recent = Some((word, token, now));
+    }
+
+    pub fn can_undo_learning(&self) -> bool {
+        self.recent.is_some()
+    }
+
+    pub fn undo_learning_at(&mut self, now: std::time::Instant) -> Option<(String, u64)> {
+        let (word, token, committed) = self.recent.take()?;
+        (now.checked_duration_since(committed)? <= std::time::Duration::from_secs(3))
+            .then_some((word, token))
     }
 
     pub fn set_learning(&mut self, counts: Option<Arc<Frequencies>>, fixed_first: bool) {
@@ -135,6 +260,7 @@ impl Engine {
     }
 
     pub fn handle(&mut self, input: Input) -> Update {
+        self.recent = None;
         if let Some(pinyin) = &mut self.pinyin {
             let update = pinyin.handle(input);
             self.preedit.clone_from(&update.preedit);
@@ -150,7 +276,6 @@ impl Engine {
     }
 
     fn handle_key(&mut self, event: KeyEvent) -> Update {
-        const MAX_PREEDIT_UTF16: usize = 512;
         if event.modifiers.ctrl || event.modifiers.alt {
             return self.snapshot(false, None);
         }
@@ -187,6 +312,7 @@ impl Engine {
             pages: 0,
             cursor: self.preedit.encode_utf16().count(),
             commit,
+            commit_cursor_back: 0,
             consumed,
         }
     }
@@ -273,6 +399,72 @@ mod tests {
         ));
         assert!(!update.consumed);
         assert_eq!(engine.preedit(), "a");
+    }
+
+    #[test]
+    fn punctuation_and_width_ignore_ctrl_and_alt_but_accept_shifted_symbols() {
+        for modifiers in [
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+            Modifiers {
+                alt: true,
+                ..Modifiers::default()
+            },
+        ] {
+            let mut e = Engine::pinyin();
+            e.set_punctuation(Punctuation {
+                full_width: true,
+                auto_pair_punctuation: true,
+                ..Punctuation::default()
+            });
+            for kind in [
+                KeyKind::Char('('),
+                KeyKind::Char('a'),
+                KeyKind::Digit(2),
+                KeyKind::Space,
+            ] {
+                let update = e.handle(modified(kind, modifiers));
+                assert!(!update.consumed && update.commit.is_none());
+                assert_eq!(update.commit_cursor_back, 0);
+                assert!(update.preedit.is_empty());
+            }
+
+            e.set_punctuation(Punctuation::default());
+            e.handle(modified(KeyKind::Digit(3), modifiers));
+            assert_eq!(
+                e.handle(key(KeyKind::Char('.'))).commit.as_deref(),
+                Some("。")
+            );
+            let mut shown = e.handle(key(KeyKind::Char('n')));
+            shown.consumed = false;
+            for ch in [';', '!', '"'] {
+                assert_eq!(e.handle(modified(KeyKind::Char(ch), modifiers)), shown);
+            }
+            let shifted = Modifiers {
+                shift: true,
+                ..Modifiers::default()
+            };
+            let result = e.handle(modified(KeyKind::Char('"'), shifted));
+            assert_eq!(result.commit, Some(shown.candidates[0].text.clone() + "“"));
+        }
+    }
+
+    #[test]
+    fn latin_buffer_ignores_punctuation_options() {
+        let mut e = Engine::new();
+        e.set_punctuation(Punctuation {
+            full_width: true,
+            auto_pair_punctuation: true,
+            ..Punctuation::default()
+        });
+        for ch in "(a1.".chars() {
+            assert!(e.handle(key(KeyKind::Char(ch))).commit.is_none());
+        }
+        let result = e.handle(key(KeyKind::Space));
+        assert_eq!(result.commit.as_deref(), Some("(a1."));
+        assert_eq!(result.commit_cursor_back, 0);
     }
 
     #[test]
