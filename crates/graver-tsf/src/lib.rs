@@ -209,9 +209,9 @@ mod tests {
             },
             UI::TextServices::{
                 CLSID_TF_InputProcessorProfiles, CLSID_TF_ThreadMgr, ITfInputProcessorProfileMgr,
-                ITfKeystrokeMgr, ITfThreadMgr, TF_INPUTPROCESSORPROFILE, TF_IPP_FLAG_ACTIVE,
-                TF_IPPMF_DONTCARECURRENTINPUTLANGUAGE, TF_PROFILETYPE_INPUTPROCESSOR,
-                TF_RP_LOCALTHREAD, TF_URP_LOCALTHREAD,
+                ITfInputProcessorProfiles, ITfKeystrokeMgr, ITfThreadMgr, TF_INPUTPROCESSORPROFILE,
+                TF_IPP_FLAG_ACTIVE, TF_PROFILETYPE_INPUTPROCESSOR, TF_RP_LOCALTHREAD,
+                TF_URP_LOCALTHREAD,
             },
         };
         unsafe {
@@ -234,10 +234,17 @@ mod tests {
                 let profiles: ITfInputProcessorProfileMgr =
                     CoCreateInstance(&CLSID_TF_InputProcessorProfiles, None, CLSCTX_INPROC_SERVER)
                         .unwrap();
+                // A different input language can defer activation until a language
+                // switch. Exercise foreground activation immediately on this thread.
+                let language = profiles
+                    .cast::<ITfInputProcessorProfiles>()
+                    .unwrap()
+                    .GetCurrentLanguage()
+                    .unwrap();
                 profiles
                     .RegisterProfile(
                         &TEXT_SERVICE_CLSID,
-                        LANGID_ZH_CN,
+                        language,
                         &PROFILE_GUID,
                         &DISPLAY_NAME.encode_utf16().collect::<Vec<_>>(),
                         &[],
@@ -253,7 +260,7 @@ mod tests {
                     profiles
                         .GetProfile(
                             TF_PROFILETYPE_INPUTPROCESSOR,
-                            LANGID_ZH_CN,
+                            language,
                             &TEXT_SERVICE_CLSID,
                             &PROFILE_GUID,
                             Default::default(),
@@ -272,7 +279,7 @@ mod tests {
                         profiles
                             .DeactivateProfile(
                                 TF_PROFILETYPE_INPUTPROCESSOR,
-                                LANGID_ZH_CN,
+                                language,
                                 &TEXT_SERVICE_CLSID,
                                 &PROFILE_GUID,
                                 Default::default(),
@@ -283,11 +290,11 @@ mod tests {
                     profiles
                         .ActivateProfile(
                             TF_PROFILETYPE_INPUTPROCESSOR,
-                            LANGID_ZH_CN,
+                            language,
                             &TEXT_SERVICE_CLSID,
                             &PROFILE_GUID,
                             Default::default(),
-                            TF_IPPMF_DONTCARECURRENTINPUTLANGUAGE,
+                            0,
                         )
                         .unwrap();
                     assert_eq!(
@@ -307,7 +314,7 @@ mod tests {
                 profiles
                     .UnregisterProfile(
                         &TEXT_SERVICE_CLSID,
-                        LANGID_ZH_CN,
+                        language,
                         &PROFILE_GUID,
                         TF_URP_LOCALTHREAD,
                     )
