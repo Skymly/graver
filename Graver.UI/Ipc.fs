@@ -11,6 +11,40 @@ module Ipc =
     open System.Text.Json
     open System.Threading
 
+    // The service assigns the pipe to the user SID. On Windows the .NET
+    // CurrentUserOnly check compares the default token owner, which can be a group.
+    let requireUserOwner (owner: IdentityReference) =
+        use identity = WindowsIdentity.GetCurrent()
+        let user = identity.User
+        if isNull user || not (user.Equals(owner)) then
+            raise (UnauthorizedAccessException("The pipe owner must be the current user."))
+
+    let connectPipe (name: string) (timeoutMs: int) (token: CancellationToken) = task {
+        let pipe = new NamedPipeClientStream(".", name, PipeDirection.InOut, PipeOptions.Asynchronous,
+                                             TokenImpersonationLevel.Anonymous)
+        try
+            do! pipe.ConnectAsync(timeoutMs, token)
+            requireUserOwner (pipe.GetAccessControl().GetOwner(typeof<SecurityIdentifier>))
+            return pipe
+        with ex ->
+            pipe.Dispose()
+            return raise ex
+    }
+
+#if DEBUG
+    // Give the F# test servers the same owner and single-user DACL as the service.
+    let createTestServer (name: string) =
+        use identity = WindowsIdentity.GetCurrent()
+        let user = identity.User
+        let security = PipeSecurity()
+        security.SetOwner(user)
+        security.SetAccessRuleProtection(true, false)
+        let allow = Security.AccessControl.AccessControlType.Allow
+        security.AddAccessRule(PipeAccessRule(user, PipeAccessRights.FullControl, allow))
+        NamedPipeServerStreamAcl.Create(name, PipeDirection.InOut, 1, PipeTransmissionMode.Byte,
+                                        PipeOptions.Asynchronous, 0, 0, security)
+#endif
+
     let pipeName () =
         use identity = WindowsIdentity.GetCurrent()
         $"Graver.{identity.User.Value}"
@@ -47,10 +81,7 @@ module Ipc =
             let budget = defaultArg timeoutMs 1800
             use timeout = new CancellationTokenSource(budget)
             let token = timeout.Token
-            use pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut,
-                                                 PipeOptions.Asynchronous ||| PipeOptions.CurrentUserOnly,
-                                                 TokenImpersonationLevel.Anonymous)
-            do! pipe.ConnectAsync(min 1000 budget, token)
+            use! pipe = connectPipe pipeName (min 1000 budget) token
             let payload = Encoding.UTF8.GetBytes(request)
             if payload.Length = 0 || payload.Length > 1048576 then raise (InvalidDataException())
             let header = Array.zeroCreate<byte> 4

@@ -8,7 +8,7 @@ open System
 open System.Buffers.Binary
 open System.Diagnostics
 open System.IO
-open System.IO.Pipes
+open System.Security.Principal
 open System.Text
 open System.Text.Json
 open System.Threading
@@ -35,11 +35,21 @@ let exe =
     | _ -> invalidArg "path" "Expected a single path to graver-service.exe"
 let folder = Directory.CreateTempSubdirectory("Graver.Tests.")
 
+let checkPipeOwner () =
+    use identity = WindowsIdentity.GetCurrent()
+    Ipc.requireUserOwner identity.User
+    let group = SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null)
+    for owner in [group; null] do
+        try
+            Ipc.requireUserOwner owner
+            failwith "accepted a group or missing pipe owner"
+        with :? UnauthorizedAccessException -> ()
+    printfn "Pipe ownership requires the current user SID"
+
 let replyOnce (name: string) (delay: int) (payload: string) = task {
     use timeout = new CancellationTokenSource(7000)
     do! Task.Delay(delay, timeout.Token)
-    use server = new NamedPipeServerStream(name, PipeDirection.InOut, 1, PipeTransmissionMode.Byte,
-                                           PipeOptions.Asynchronous ||| PipeOptions.CurrentUserOnly)
+    use server = Ipc.createTestServer name
     do! server.WaitForConnectionAsync(timeout.Token)
     let header = Array.zeroCreate<byte> 4
     do! server.ReadExactlyAsync(Memory header, timeout.Token)
@@ -95,9 +105,7 @@ let withServiceThen afterExit test =
     start.Environment["LOCALAPPDATA"] <- folder.FullName
     use service = Process.Start(start)
     try
-        use pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous ||| PipeOptions.CurrentUserOnly,
-                                             Security.Principal.TokenImpersonationLevel.Anonymous)
-        pipe.Connect(5000)
+        use pipe = run (Ipc.connectPipe pipeName 5000 CancellationToken.None)
         let send (data: string) =
             use timeout = new CancellationTokenSource(3000)
             let header = Array.zeroCreate<byte> 4
@@ -139,6 +147,7 @@ let verify (replay: string -> JsonElement) (settings: Ipc.Settings) =
     check (contains "zongguo" "中国" = settings.fuzzy_retroflex) "retroflex"
 
 try
+    checkPipeOwner()
     checkStartup()
     checkErrors()
     withServiceThen checkExited (fun replay press ->
